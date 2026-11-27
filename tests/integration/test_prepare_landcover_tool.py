@@ -488,15 +488,37 @@ def test_invalid_crs_mismatch_is_rejected_without_transformation():
         assert env.outputs() == []
 
 
-def test_invalid_whole_raster_pixel_limit():
+def test_invalid_aoi_window_pixel_limit():
     with environment() as env:
         raster, _ = env.raster(name="grand", width=1001, height=1000)
-        aoi, fid = env.aoi()                                 # périmètre minuscule
+        whole = ("POLYGON ((341000 7641900, 341500.5 7641900, 341500.5 7642400, "
+                 "341000 7642400, 341000 7641900))")         # tout le raster
+        aoi, fid = env.aoi(wkt=whole)
         dispatcher, _ = env.dispatcher()
         response = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
         assert response.error["code"] == "INVALID_PARAMS", response.error
         assert "1 000 000" in response.error["message"]
+        assert "1001 x 1000" in response.error["message"]
         assert env.outputs() == []
+
+
+def test_real_task_large_raster_small_aoi_reads_window_only():
+    with environment() as env:
+        raster, _ = env.raster(name="grand", width=1001, height=1000)
+        aoi, fid = env.aoi()                                 # périmètre de 4 x 4 pixels
+        dispatcher, _ = env.dispatcher()
+        started = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        report = final.data
+        assert (report["grid"]["width"], report["grid"]["height"]) == (4, 4)
+        assert report["grid"]["geotransform"] == list(GRID)
+        assert report["source_window"] == {
+            "xoff": 0, "yoff": 0, "width": 4, "height": 4,
+            "source_width": 1001, "source_height": 1000,
+        }
+        assert report["counts"]["total_pixels"] == 16
 
 
 # --- Vraie tâche ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ from ..core.jobs import (
 from ..core.landcover import (
     DelineationConfig,
     PreparationConfig,
+    aoi_window,
     resolve_output_parent,
     validate_rgb_bands,
 )
@@ -322,13 +323,25 @@ def _build_preparation_step(
     if raster.bandCount() != 3:
         _reject("Cette préparation exige exactement trois bandes raster.")
 
-    if raster.width() * raster.height() > config.max_pixels:
-        _reject(
-            "Cette version est limitée à 1 000 000 pixels sur le raster "
-            "entier, même si le périmètre est plus petit."
-        )
-
     geometry = _read_aoi_geometry(aoi, aoi_feature_id)
+    # Même fenêtre que prepare.py : seule l'emprise du périmètre est lue.
+    extent, box = raster.extent(), geometry.boundingBox()
+    try:
+        _, _, win_width, win_height = aoi_window(
+            (box.xMinimum(), box.xMaximum(), box.yMinimum(), box.yMaximum()),
+            (extent.xMinimum(), raster.rasterUnitsPerPixelX(), 0.0,
+             extent.yMaximum(), 0.0, -raster.rasterUnitsPerPixelY()),
+            raster.width(), raster.height(),
+        )
+    except ValueError as exc:
+        _reject(str(exc))
+    if win_width * win_height > config.max_pixels:
+        limit = f"{config.max_pixels:_}".replace("_", " ")
+        _reject(
+            f"La fenêtre du périmètre couvre {win_width} x {win_height} pixels : "
+            f"cette version est limitée à {limit} pixels dans l'emprise du "
+            "périmètre (le raster entier peut être plus grand)."
+        )
     bands = validate_rgb_bands(rgb_bands, raster.bandCount())
     path_text = source_path(raster)
     if not path_text:
@@ -403,7 +416,9 @@ def prepare_landcover_inputs(
 ) -> Steps:
     """Prépare les entrées OBIA dans un nouveau dossier, sans segmentation.
 
-    GeoTIFF local à trois bandes, limité à un million de pixels.
+    GeoTIFF local à trois bandes, de taille quelconque : seule la fenêtre
+    couvrant l'emprise du périmètre est lue, limitée à un million de pixels
+    (≈ 25 ha à 0,5 m). Les sorties sont sur la grille de cette fenêtre.
     Le périmètre doit déjà partager le SCR projeté métrique du raster.
     Produit les rasters de préparation et leur manifeste, sans modifier
     la source ni charger de couche. Exécution par job avec annulation

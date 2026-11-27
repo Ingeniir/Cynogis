@@ -7,9 +7,31 @@ import pytest
 from cynogis.core.landcover import (
     LandcoverConfig,
     PreparationConfig,
+    aoi_window,
     resolve_output_parent,
     validate_rgb_bands,
 )
+
+GRID = (341000.0, 0.5, 0.0, 7642400.0, 0.0, -0.5)
+
+
+@pytest.mark.parametrize(("envelope", "expected"), [
+    ((341000, 341002, 7642398, 7642400), (0, 0, 4, 4)),        # aligné sur la grille
+    ((341001.2, 341001.8, 7642398.1, 7642399.4), (2, 1, 2, 3)),  # arrondi vers l'extérieur
+    ((340990, 341010, 7642390, 7642410), (0, 0, 10, 10)),      # borné au raster
+    ((341004, 341010, 7642395, 7642396), (8, 8, 2, 2)),        # déborde en bas à droite
+])
+def test_aoi_window(envelope, expected):
+    assert aoi_window(envelope, GRID, 10, 10) == expected
+
+
+@pytest.mark.parametrize("envelope", [
+    (341010, 341020, 7642398, 7642400),   # à droite du raster
+    (340990, 341000, 7642398, 7642400),   # bord commun seulement
+])
+def test_aoi_window_outside_raster(envelope):
+    with pytest.raises(ValueError, match="ne recouvre pas"):
+        aoi_window(envelope, GRID, 10, 10)
 
 
 def test_default_config():
