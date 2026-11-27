@@ -1,4 +1,4 @@
-"""LandcoverPreparationTask.finished() lorsque forget() échoue.
+"""LandcoverStepTask.finished() lorsque forget() échoue.
 
 Nécessite PyQGIS. Sous pytest sans QGIS, le module est ignoré. Le Python de QGIS
 n'embarquant pas pytest, le fichier s'exécute aussi directement :
@@ -6,7 +6,7 @@ n'embarquant pas pytest, le fichier s'exécute aussi directement :
     "C:/Program Files/QGIS 4.2.1/bin/python-qgis.bat" \
         tests/integration/test_landcover_task_finished.py
 
-- test_double_* : vraie classe LandcoverPreparationTask, jamais enregistrée dans
+- test_double_* : vraie classe LandcoverStepTask, jamais enregistrée dans
   QgsTaskManager ; finished() appelé directement ; forget/done/isCanceled en doubles ;
 - test_jobmanager_double_* : vrai JobManager, exécuteur double qui renvoie la tâche ;
 - test_real_task_* : vraie tâche dans QgsTaskManager, vrai ProcessingExecutor,
@@ -51,7 +51,7 @@ from cynogis.core.landcover_execution import LandcoverCancelledError  # noqa: E4
 from cynogis.landcover_processing import prepare as preparation  # noqa: E402
 from cynogis.tools import landcover_guard as guard_mod  # noqa: E402
 from cynogis.tools import tasks as tasks_mod  # noqa: E402
-from cynogis.tools.landcover_tasks import LandcoverPreparationTask  # noqa: E402
+from cynogis.tools.landcover_step_tasks import LandcoverStepTask  # noqa: E402
 
 GUARD = guard_mod._PROPERTY_NAME
 
@@ -98,7 +98,7 @@ class Recorder:
 
 
 def make_task(recorder, *, result=None, error=None, cancelled=False):
-    task = LandcoverPreparationTask(step(), recorder.done, recorder.forget)
+    task = LandcoverStepTask(step(), recorder.done, recorder.forget)
     task.result, task.error = result, error
     task.isCanceled = lambda: cancelled                    # double : pas de tâche lancée
     return task
@@ -213,7 +213,7 @@ class TaskExecutor:
         def forget(_task):
             raise self.forget_error
 
-        task = LandcoverPreparationTask(step, done, forget)
+        task = LandcoverStepTask(step, done, forget)
         self.tasks.append(task)
         return task
 
@@ -295,7 +295,7 @@ def test_real_task_release_failure_keeps_guard_busy():
                 manager = JobManager(executor)
                 published = []
                 job = _obia_job(manager, published)
-                assert isinstance(job.handle, LandcoverPreparationTask)
+                assert isinstance(job.handle, LandcoverStepTask)
                 assert spin(lambda: job.status != "running"), "tâche non terminée"
 
             assert job.status == "failed" and manager.running is None
