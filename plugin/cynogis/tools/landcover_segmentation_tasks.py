@@ -8,10 +8,7 @@ from typing import Any
 from qgis.core import QgsTask
 
 from ..core.jobs import Done, SegmentLandcover
-from ..core.landcover_execution import (
-    SegmentationCancelledError,
-    SegmentationControl,
-)
+from ..core.landcover_execution import LandcoverCancelledError, LandcoverControl
 
 
 class LandcoverSegmentationTask(QgsTask):
@@ -35,9 +32,10 @@ class LandcoverSegmentationTask(QgsTask):
 
     def run(self) -> bool:
         try:
-            control = SegmentationControl(
+            control = LandcoverControl(
                 on_progress=self.setProgress,
                 is_cancelled=self.isCanceled,
+                label="Segmentation OBIA",
             )
             control.check_cancelled()
 
@@ -83,7 +81,7 @@ class LandcoverSegmentationTask(QgsTask):
             # Conserver un éventuel manifeste complet après annulation tardive.
             self.done(
                 self.result,
-                SegmentationCancelledError("Segmentation OBIA annulée depuis QGIS."),
+                LandcoverCancelledError("Segmentation OBIA annulée depuis QGIS."),
             )
         elif not success or self.result is None:
             self.done(
