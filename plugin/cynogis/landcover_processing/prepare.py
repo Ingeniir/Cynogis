@@ -2,7 +2,8 @@
 
 Dépendances : NumPy et osgeo.
 Aucun import QGIS ou Qt.
-Version initiale réservée aux petits extraits, sans rééchantillonnage.
+Seule la fenêtre couvrant le périmètre est lue (limite max_pixels sur cette
+fenêtre), sans rééchantillonnage.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 import numpy as np
 from osgeo import gdal, ogr, osr
 
-from ..core.landcover import PreparationConfig, validate_rgb_bands
+from ..core.landcover import PreparationConfig, aoi_window, validate_rgb_bands
 from ..core.landcover_execution import PreparationControl
 
 
@@ -56,7 +57,26 @@ def _json_number(value):
     return str(value)
 
 
-def _read_source(path: Path, bands: list[int], config: PreparationConfig):
+def _aoi_geometry(wkb: bytes):
+    geometry = ogr.CreateGeometryFromWkb(wkb)
+    if geometry is None:
+        raise ValueError("WKB du périmètre illisible.")
+
+    if geometry.GetGeometryName() not in {"POLYGON", "MULTIPOLYGON"}:
+        raise ValueError("Un polygone ou multipolygone linéaire est nécessaire.")
+
+    if geometry.IsEmpty() or not geometry.IsValid():
+        raise ValueError("Le périmètre est vide ou invalide.")
+    return geometry
+
+
+def _read_source(
+    path: Path, bands: list[int], config: PreparationConfig, aoi, aoi_crs_wkt: str
+):
+    """Lit seulement la fenêtre du raster qui couvre l'emprise du périmètre.
+
+    max_pixels porte sur cette fenêtre, pas sur le raster entier.
+    """
     if not path.is_file():
         raise ValueError("Le fichier raster local est introuvable.")
 
@@ -75,8 +95,8 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
         selected = validate_rgb_bands(bands, source.RasterCount)
         width, height = source.RasterXSize, source.RasterYSize
 
-        if width <= 0 or height <= 0 or width * height > config.max_pixels:
-            raise ValueError("Dimensions invalides ou limite max_pixels dépassée.")
+        if width <= 0 or height <= 0:
+            raise ValueError("Dimensions du raster invalides.")
 
         transform = source.GetGeoTransform(can_return_null=True)
         if transform is None or not all(math.isfinite(v) for v in transform):
@@ -104,8 +124,20 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
         ):
             raise ValueError("Le SCR doit être projeté et exprimé en mètres.")
 
+        if not reference.IsSame(_srs(aoi_crs_wkt)):
+            raise ValueError("Le périmètre et le raster doivent avoir le même SCR.")
+
+        xoff, yoff, win_width, win_height = aoi_window(
+            aoi.GetEnvelope(), transform, width, height
+        )
+        if win_width * win_height > config.max_pixels:
+            raise ValueError(
+                f"Fenêtre du périmètre de {win_width} x {win_height} pixels : "
+                f"limite max_pixels ({config.max_pixels}) dépassée."
+            )
+
         arrays = []
-        validity = np.ones((height, width), dtype=bool)
+        validity = np.ones((win_height, win_width), dtype=bool)
         metadata = []
 
         for index in selected:
@@ -113,14 +145,14 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
             if band.DataType != gdal.GDT_Byte:
                 raise ValueError("Toutes les bandes sélectionnées doivent être Byte.")
 
-            values = band.ReadAsArray()
-            mask = band.GetMaskBand().ReadAsArray()
+            values = band.ReadAsArray(xoff, yoff, win_width, win_height)
+            mask = band.GetMaskBand().ReadAsArray(xoff, yoff, win_width, win_height)
 
             if (
                 values is None
                 or mask is None
-                or values.shape != (height, width)
-                or mask.shape != (height, width)
+                or values.shape != (win_height, win_width)
+                or mask.shape != (win_height, win_width)
             ):
                 raise RuntimeError("Lecture incomplète d'une bande ou de son masque.")
 
@@ -135,31 +167,25 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
                 "mask_flags": band.GetMaskFlags(),
             })
 
+        # Grille de la fenêtre : origine décalée, résolution inchangée.
         grid = {
-            "width": width,
-            "height": height,
-            "geotransform": list(transform),
+            "width": win_width,
+            "height": win_height,
+            "geotransform": [
+                transform[0] + xoff * transform[1], transform[1], 0.0,
+                transform[3] + yoff * transform[5], 0.0, transform[5],
+            ],
             "crs_wkt": projection,
         }
-        return np.stack(arrays), validity, grid, metadata
+        window = {
+            "xoff": xoff, "yoff": yoff, "width": win_width, "height": win_height,
+            "source_width": width, "source_height": height,
+        }
+        return np.stack(arrays), validity, grid, metadata, window
 
 
-def _aoi_mask(wkb: bytes, crs_wkt: str, grid: dict):
+def _aoi_mask(geometry, grid: dict):
     reference = _srs(grid["crs_wkt"])
-    aoi_reference = _srs(crs_wkt)
-
-    if not reference.IsSame(aoi_reference):
-        raise ValueError("Le périmètre et le raster doivent avoir le même SCR.")
-
-    geometry = ogr.CreateGeometryFromWkb(wkb)
-    if geometry is None:
-        raise ValueError("WKB du périmètre illisible.")
-
-    if geometry.GetGeometryName() not in {"POLYGON", "MULTIPOLYGON"}:
-        raise ValueError("Un polygone ou multipolygone linéaire est nécessaire.")
-
-    if geometry.IsEmpty() or not geometry.IsValid():
-        raise ValueError("Le périmètre est vide ou invalide.")
 
     driver_name = (
         "MEM"
@@ -357,11 +383,12 @@ def prepare_native_inputs(
     if not output_parent.is_dir():
         raise ValueError("Le dossier parent de sortie doit déjà exister.")
 
-    rgb, validity, grid, band_metadata = _read_source(
-        raster_path, rgb_bands, config
+    geometry = _aoi_geometry(aoi_wkb)
+    rgb, validity, grid, band_metadata, window = _read_source(
+        raster_path, rgb_bands, config, geometry, aoi_crs_wkt
     )
     control.checkpoint(20)
-    aoi = _aoi_mask(aoi_wkb, aoi_crs_wkt, grid)
+    aoi = _aoi_mask(geometry, grid)
     control.checkpoint(30)
 
     if not np.any(aoi):
@@ -441,6 +468,9 @@ def prepare_native_inputs(
             },
             "configuration": config.to_dict(),
             "grid": grid,
+            # ponytail: les comptages « *_whole_raster » gardent leur nom (schéma 1,
+            # relus par persist.py) mais portent sur cette fenêtre, pas sur la source.
+            "source_window": window,
             "aoi": {
                 "wkb_sha256": hashlib.sha256(aoi_wkb).hexdigest(),
                 "crs_wkt": aoi_crs_wkt,
