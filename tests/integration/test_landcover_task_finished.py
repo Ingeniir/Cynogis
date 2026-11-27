@@ -47,7 +47,7 @@ if _QGS is None:
 from cynogis.core.errors import ErrorCode, ToolError  # noqa: E402
 from cynogis.core.jobs import JobManager, PrepareLandcover  # noqa: E402
 from cynogis.core.landcover import PreparationConfig  # noqa: E402
-from cynogis.core.landcover_execution import PreparationCancelledError  # noqa: E402
+from cynogis.core.landcover_execution import LandcoverCancelledError  # noqa: E402
 from cynogis.landcover_processing import prepare as preparation  # noqa: E402
 from cynogis.tools import landcover_guard as guard_mod  # noqa: E402
 from cynogis.tools import tasks as tasks_mod  # noqa: E402
@@ -117,7 +117,7 @@ def test_double_forget_ok_paths_unchanged():
     task = make_task(rec, result=report, cancelled=True)
     task.finished(True)
     (value, error), = rec.delivered
-    assert value is report and type(error) is PreparationCancelledError
+    assert value is report and type(error) is LandcoverCancelledError
 
     original = OSError("disque plein")
     rec = Recorder()
@@ -147,9 +147,9 @@ def test_double_forget_failure_after_success():
     assert error.__cause__ is cleanup
 
 
-# --- 3. forget() lève après PreparationCancelledError ----------------------------------------
+# --- 3. forget() lève après LandcoverCancelledError ----------------------------------------
 def test_double_forget_failure_after_cancellation_error():
-    cancelled = PreparationCancelledError("Préparation OBIA annulée.")
+    cancelled = LandcoverCancelledError("Préparation OBIA annulée.")
     cleanup = ValueError("libération impossible")
     rec = Recorder(cleanup)
     task = make_task(rec, error=cancelled, cancelled=True)
@@ -158,13 +158,13 @@ def test_double_forget_failure_after_cancellation_error():
     (value, error), = rec.delivered
     assert value is None
     assert type(error) is RuntimeError                      # pas une annulation propre
-    assert not isinstance(error, PreparationCancelledError)
+    assert not isinstance(error, LandcoverCancelledError)
     assert error.__cause__ is cancelled                     # erreur initiale accessible
     assert "libération impossible" in str(error)
 
 
 def test_double_forget_failure_with_cancel_flag_only():
-    # Annulation signalée par isCanceled() seul : aucune PreparationCancelledError
+    # Annulation signalée par isCanceled() seul : aucune LandcoverCancelledError
     # n'existe encore, la cause est donc l'erreur de forget().
     cleanup = ValueError("libération impossible")
     rec = Recorder(cleanup)
@@ -250,7 +250,7 @@ def test_jobmanager_double_finalization_error_fails_job():
         if scenario == "cancel_requested":
             manager.cancel(job, "Annulation demandée.")
             assert job.status == "running"
-            task.result, task.error = None, PreparationCancelledError("annulée")
+            task.result, task.error = None, LandcoverCancelledError("annulée")
         elif scenario == "detached":
             manager.detach_finishers()
 

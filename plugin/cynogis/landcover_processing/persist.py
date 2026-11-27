@@ -31,7 +31,7 @@ from typing import Any
 import numpy as np
 from osgeo import gdal, osr
 
-from ..core.landcover_execution import SegmentationControl
+from ..core.landcover_execution import LandcoverControl, landcover_control
 from .segment import MAX_PIXELS, MAX_REQUESTED_SEGMENTS, SlicConfig, segment_rgb
 
 _INPUT_NAMES = (
@@ -314,7 +314,7 @@ def persist_segmentation(
     preparation_directory: Path,
     output_parent: Path,
     config: SlicConfig | None = None,
-    control: SegmentationControl | None = None,
+    control: LandcoverControl | None = None,
 ) -> dict[str, Any]:
     """Segmente une préparation complète et publie un nouveau dossier.
 
@@ -324,7 +324,7 @@ def persist_segmentation(
     Un nettoyage impossible est une RuntimeError, chaînée à l'erreur initiale.
     control fournit des callbacks facultatifs de progression et d'annulation.
     Sans control, les appels existants conservent leur comportement.
-    SegmentationCancelledError signale une annulation détectée à un checkpoint.
+    LandcoverCancelledError signale une annulation détectée à un checkpoint.
     Les callbacks s'exécutent dans le thread appelant ; leur erreur se propage.
     Les pourcentages indiquent des phases, pas une estimation du temps restant.
     SLIC, GDAL et le calcul des empreintes ne sont pas interrompus en cours.
@@ -332,10 +332,7 @@ def persist_segmentation(
     le manifeste est alors publié et le résultat complet retourné.
     Aucun callback n'est exécuté après publication du manifeste.
     """
-    if control is None:
-        control = SegmentationControl()
-    if not isinstance(control, SegmentationControl):
-        raise ValueError("control doit être un SegmentationControl.")
+    control = landcover_control(control, "Segmentation OBIA")
     control.checkpoint(0)
 
     if config is None:

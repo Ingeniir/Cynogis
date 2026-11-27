@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.landcover import DelineationConfig
-from ..core.landcover_execution import DelineationControl
+from ..core.landcover_execution import LandcoverControl, landcover_control
 from .merge import merge_segments
 from .persist_features import _directory, _schema
 from .persist_features import _snapshot as _source_snapshot
@@ -154,19 +154,16 @@ def _write_units(path: Path, regions, grid: dict, stats: dict, ndvi=None) -> int
 def persist_delineation(
     *, preparation_directory: Path, segmentation_directory: Path,
     features_directory: Path, output_parent: Path,
-    config: DelineationConfig | None = None, control: DelineationControl | None = None,
+    config: DelineationConfig | None = None, control: LandcoverControl | None = None,
 ) -> dict[str, Any]:
     """Fusionne les objets et publie les unités dans un nouveau dossier delineation_*.
 
     Les trois sources doivent être distinctes et complètes (schéma 1) ; le parent de
     sortie existe et n'est dans aucune d'elles. En cas d'échec, seul le dossier créé
-    est supprimé. Annulation coopérative aux checkpoints (DelineationCancelledError) ;
+    est supprimé. Annulation coopérative aux checkpoints (LandcoverCancelledError) ;
     aucun callback après publication de delineation.json.
     """
-    if control is None:
-        control = DelineationControl()
-    if not isinstance(control, DelineationControl):
-        raise ValueError("control doit être un DelineationControl.")
+    control = landcover_control(control, "Délimitation OBIA")
     control.checkpoint(0)
     if config is None:
         config = DelineationConfig()

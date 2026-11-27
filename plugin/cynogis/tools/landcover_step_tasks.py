@@ -13,12 +13,7 @@ from typing import Any
 from qgis.core import QgsTask
 
 from ..core.jobs import DelineateLandcover, Done, ExtractLandcoverFeatures
-from ..core.landcover_execution import (
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
-)
+from ..core.landcover_execution import LandcoverCancelledError, LandcoverControl
 
 
 def _run_features(step: ExtractLandcoverFeatures, control) -> dict[str, Any]:
@@ -45,11 +40,10 @@ def _run_delineation(step: DelineateLandcover, control) -> dict[str, Any]:
     )
 
 
-# Type d'étape → (contrôle, annulation, exécution). Moteurs importés dans le worker.
+# Type d'étape → exécution. Moteurs importés dans le worker.
 _KINDS = {
-    ExtractLandcoverFeatures: (
-        FeatureExtractionControl, FeatureExtractionCancelledError, _run_features),
-    DelineateLandcover: (DelineationControl, DelineationCancelledError, _run_delineation),
+    ExtractLandcoverFeatures: _run_features,
+    DelineateLandcover: _run_delineation,
 }
 
 
@@ -69,15 +63,15 @@ class LandcoverStepTask(QgsTask):
         self.step = step
         self.done = done
         self.forget = forget
-        self._control_type, self._cancelled_type, self._run = kind
+        self._run = kind
         self.result: dict[str, Any] | None = None
         self.error: Exception | None = None
         self._delivered = False
 
     def run(self) -> bool:
         try:
-            control = self._control_type(
-                on_progress=self.setProgress, is_cancelled=self.isCanceled)
+            control = LandcoverControl(on_progress=self.setProgress,
+                                       is_cancelled=self.isCanceled, label=self.step.label)
             control.check_cancelled()
             self.result = self._run(self.step, control)
         except Exception as error:
@@ -111,7 +105,7 @@ class LandcoverStepTask(QgsTask):
         elif self.isCanceled():
             # Conserver un éventuel manifeste complet après annulation tardive.
             self.done(self.result,
-                      self._cancelled_type(f"{self.step.label} annulée depuis QGIS."))
+                      LandcoverCancelledError(f"{self.step.label} annulée depuis QGIS."))
         elif not success or self.result is None:
             self.done(None, RuntimeError(
                 f"{self.step.label} : tâche terminée sans résultat ni erreur explicite."))
