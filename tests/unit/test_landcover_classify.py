@@ -1,0 +1,108 @@
+"""Classification déterministe des unités OBIA (core/landcover_classify.py), sans QGIS."""
+import copy
+import json
+
+import pytest
+
+from cynogis.core.landcover_classify import (
+    DEFAULT_RULES_FILE,
+    FEATURES,
+    classify,
+    load_rules,
+    parse_rules,
+    unit_features,
+)
+from cynogis.core.landscape import BY_CODE, GROUPS
+
+BASE = {
+    "schema_version": 1, "name": "essai", "version": "1", "status": "test",
+    "default_code": "0",
+    "scales": {"exg": 0.1, "brightness": 50, "ndvi_mean": 0.2},
+    "rules": [
+        {"id": "vert_pir", "code": "3", "all": [{"feature": "ndvi_mean", "min": 0.4}]},
+        {"id": "vert_rgb", "code": "2", "only_without": ["ndvi_mean"],
+         "all": [{"feature": "exg", "min": 0.1}, {"feature": "brightness", "max": 150}]},
+    ],
+}
+
+
+def _features(**values):
+    base = dict.fromkeys(FEATURES)
+    base.update(values)
+    return base
+
+
+def test_regles_livrees_valides_et_dans_la_nomenclature():
+    rules = load_rules()
+    assert DEFAULT_RULES_FILE.name == "obia_rules.json"
+    assert rules.default_code == "0" and len(rules.sha256) == 64
+    assert all(rule.code in BY_CODE for rule in rules.rules)
+    assert {rule.code for rule in rules.rules} <= set(GROUPS)  # grands postes seulement
+    assert "4" not in {rule.code for rule in rules.rules}      # zones humides : jamais
+    assert "expérimental" in rules.status
+
+
+def test_premiere_regle_satisfaite_et_score():
+    rules = parse_rules(BASE)
+    # Marge min : exg (0.2-0.1)/0.1 = 1 ; luminosité (150-100)/50 = 1 → score 1.
+    assert classify(_features(exg=0.2, brightness=100), rules) == ("2", 1.0, "vert_rgb")
+    # Au ras du seuil : score 0 ; marge bornée à 1 au-delà.
+    assert classify(_features(exg=0.1, brightness=100), rules) == ("2", 0.0, "vert_rgb")
+    assert classify(_features(exg=0.9, brightness=0), rules)[1] == 1.0
+    assert classify(_features(exg=0.05, brightness=100), rules) == ("0", None, None)
+
+
+def test_regles_pir_et_repli_rgb():
+    rules = parse_rules(BASE)
+    # Avec NDVI : la règle RGB de repli n'est jamais évaluée.
+    assert classify(_features(ndvi_mean=0.5, exg=0.3, brightness=100), rules)[0] == "3"
+    assert classify(_features(ndvi_mean=0.1, exg=0.3, brightness=100), rules)[0] == "0"
+    # Sans NDVI : la règle PIR est ignorée, le repli RGB s'applique.
+    assert classify(_features(exg=0.3, brightness=100), rules)[0] == "2"
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda d: d.update(schema_version=2), "schema_version"),
+    (lambda d: d["scales"].update(inconnue=1), "scales"),
+    (lambda d: d["scales"].update(exg=0), "strictement positives"),
+    (lambda d: d["rules"][0].update(code="9.9.9"), "hors nomenclature"),
+    (lambda d: d.update(default_code="x"), "hors nomenclature"),
+    (lambda d: d["rules"][1].update(id="vert_pir"), "double"),
+    (lambda d: d["rules"][0]["all"][0].update(feature="texture"), "échelle manquante"),
+    (lambda d: d["rules"][0]["all"][0].update(feature="pente"), "inconnue"),
+    (lambda d: d["rules"][0]["all"][0].update(min=None), "min et/ou max"),
+    (lambda d: d["rules"][0]["all"][0].update(max=0.1), "min et/ou max"),
+    (lambda d: d["rules"][0]["all"][0].update(min=True), "nombre fini"),
+    (lambda d: d["rules"][0].update(all=[]), "au moins une condition"),
+    (lambda d: d["rules"][1].update(only_without=["pente"]), "only_without"),
+    (lambda d: d.update(rules=[]), "aucune règle"),
+    (lambda d: d.update(status=""), "status"),
+])
+def test_regles_invalides_refusees(change, message):
+    data = copy.deepcopy(BASE)
+    change(data)
+    with pytest.raises(ValueError, match=message):
+        parse_rules(data)
+
+
+def test_fichier_illisible(tmp_path):
+    bad = tmp_path / "regles.json"
+    bad.write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match="illisibles"):
+        load_rules(bad)
+    good = tmp_path / "ok.json"
+    good.write_text(json.dumps(BASE), encoding="utf-8")
+    assert load_rules(good).name == "essai"
+
+
+def test_caracteristiques_d_unite():
+    features = unit_features([100, 150, 50], [10, 20, 30], 0.42, 250.0)
+    assert features["brightness"] == 100
+    assert features["exg"] == pytest.approx((300 - 150) / 300)
+    assert features["blue_ratio"] == pytest.approx(50 / 300)
+    assert features["saturation"] == pytest.approx((150 - 50) / 150)
+    assert features["texture"] == 20
+    assert features["ndvi_mean"] == 0.42 and features["area_m2"] == 250.0
+    black = unit_features([0, 0, 0], [0, 0, 0], None, 1.0)
+    assert black["exg"] == black["blue_ratio"] == black["saturation"] == 0.0
+    assert black["ndvi_mean"] is None
