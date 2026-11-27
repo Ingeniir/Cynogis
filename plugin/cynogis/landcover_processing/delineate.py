@@ -26,13 +26,18 @@ from pathlib import Path
 from typing import Any
 
 from ..core.landcover import DelineationConfig
+from ..core.landcover_classify import classify, load_rules, unit_features
 from ..core.landcover_execution import LandcoverControl, landcover_control
+from ..core.landscape import BY_CODE, GROUPS
 from .merge import merge_segments
 from .persist_features import _directory, _schema
 from .persist_features import _snapshot as _source_snapshot
 
 _FEATURE_FILES = ("objects.npy", "edges.npy", "features.json")
 LAYER_NAME = "units"
+# Champs de classe (pays_* : mêmes noms que classify_landscape) ; score entre les deux.
+CLASS_TEXT_FIELDS = ("pays_code", "pays_lib", "pays_grp", "pays_detail",
+                     "statut", "regle", "provenance")
 
 
 def _snapshot(prep: Path, seg: Path, feat: Path) -> dict:
@@ -94,8 +99,13 @@ def unit_ndvi_means(red, nir, regions, units: int):
     return means, int(inside.sum() - usable.sum())
 
 
-def _write_units(path: Path, regions, grid: dict, stats: dict, ndvi=None) -> int:
-    """Vectorise regions dans un GeoPackage neuf ; renvoie le nombre de polygones."""
+def _write_units(path: Path, regions, grid: dict, fields: list[tuple[str, str]],
+                 rows: dict[int, dict]) -> int:
+    """Vectorise regions dans un GeoPackage neuf ; renvoie le nombre de polygones.
+
+    fields : (nom, "int" | "real" | "text") dans l'ordre des colonnes, unit_id en tête ;
+    rows : valeurs par unité (None = NULL).
+    """
     from osgeo import gdal, ogr, osr
 
     from . import persist as io
@@ -119,12 +129,9 @@ def _write_units(path: Path, regions, grid: dict, stats: dict, ndvi=None) -> int
         layer = output.CreateLayer(LAYER_NAME, reference, ogr.wkbPolygon)
         if layer is None:
             raise RuntimeError("Création de la couche des unités impossible.")
-        for name, kind in (("unit_id", ogr.OFTInteger64), ("pixel_count", ogr.OFTInteger64),
-                           ("area_plan_m2", ogr.OFTReal), ("segment_count", ogr.OFTInteger),
-                           ("red_mean", ogr.OFTReal), ("green_mean", ogr.OFTReal),
-                           ("blue_mean", ogr.OFTReal),
-                           *((("ndvi_mean", ogr.OFTReal),) if ndvi is not None else ())):
-            io._check(layer.CreateField(ogr.FieldDefn(name, kind)), f"champ {name}")
+        kinds = {"int": ogr.OFTInteger64, "real": ogr.OFTReal, "text": ogr.OFTString}
+        for name, kind in fields:
+            io._check(layer.CreateField(ogr.FieldDefn(name, kinds[kind])), f"champ {name}")
         # La bande sert de masque : 0 (hors analyse) n'est pas vectorisé ; 4 voisins.
         io._check(gdal.Polygonize(band, band, layer, 0, [], callback=None), "vectorisation")
         band = None
@@ -136,14 +143,9 @@ def _write_units(path: Path, regions, grid: dict, stats: dict, ndvi=None) -> int
         for fid in fids:
             feature = layer.GetFeature(fid)
             unit = feature.GetFieldAsInteger64("unit_id")
-            pixel_count, area, segments, mean = stats[unit]
-            feature.SetField("pixel_count", pixel_count)
-            feature.SetField("area_plan_m2", area)
-            feature.SetField("segment_count", segments)
-            for name, value in zip(("red_mean", "green_mean", "blue_mean"), mean, strict=True):
-                feature.SetField(name, value)
-            if ndvi is not None and ndvi[unit - 1] is not None:
-                feature.SetField("ndvi_mean", ndvi[unit - 1])  # None : champ laissé NULL
+            for name, value in rows[unit].items():
+                if value is not None:                   # None : champ laissé NULL
+                    feature.SetField(name, value)
             io._check(layer.SetFeature(feature), "mise à jour d'une unité")
             polygons += 1
         io._check(layer.CommitTransaction(), "fin de transaction")
@@ -155,6 +157,7 @@ def persist_delineation(
     *, preparation_directory: Path, segmentation_directory: Path,
     features_directory: Path, output_parent: Path,
     config: DelineationConfig | None = None, control: LandcoverControl | None = None,
+    rules_path: Path | None = None,
 ) -> dict[str, Any]:
     """Fusionne les objets et publie les unités dans un nouveau dossier delineation_*.
 
@@ -162,9 +165,14 @@ def persist_delineation(
     sortie existe et n'est dans aucune d'elles. En cas d'échec, seul le dossier créé
     est supprimé. Annulation coopérative aux checkpoints (LandcoverCancelledError) ;
     aucun callback après publication de delineation.json.
+
+    Chaque unité reçoit une classe proposée (grand poste de la nomenclature ou
+    « Indéterminé ») par les règles déterministes de rules_path (par défaut
+    config/obia_rules.json), avec score, statut « proposé » et provenance.
     """
     control = landcover_control(control, "Délimitation OBIA")
     control.checkpoint(0)
+    rules = load_rules(rules_path)
     if config is None:
         config = DelineationConfig()
     if not isinstance(config, DelineationConfig):
@@ -222,12 +230,14 @@ def persist_delineation(
                     minlength=units + 1)[1:] / counts[1:]
         for c in range(3)
     ], axis=1)
-    stats = {
-        unit: (int(counts[unit]), float(counts[unit] * pixel_area), int(segments[unit]),
-               [float(v) for v in means[unit - 1]])
-        for unit in range(1, units + 1)
-    }
-    areas = np.array([value[1] for value in stats.values()])
+    # Écart-type de population de l'unité à partir de ceux de ses objets :
+    # Var = somme n_i (s_i² + (m_i - m)²) / N par bande (s : écart-type, m : moyenne).
+    spread = (objects["rgb_std"] ** 2
+              + (objects["rgb_mean"] - means[unit_of_object - 1]) ** 2) * weights[:, None]
+    stds = np.sqrt(np.stack([
+        np.bincount(unit_of_object, weights=spread[:, c], minlength=units + 1)[1:]
+        for c in range(3)], axis=1) / counts[1:, None])
+    areas = counts[1:] * pixel_area
 
     ndvi, ndvi_report = None, None
     nir_path = prep / "image_nir.tif"
@@ -251,6 +261,45 @@ def persist_delineation(
             "unit_ndvi": ({"min": min(known), "median": float(np.median(known)),
                            "max": max(known)} if known else None),
         }
+
+    fields = [("unit_id", "int"), ("pixel_count", "int"), ("area_plan_m2", "real"),
+              ("segment_count", "int"), ("red_mean", "real"), ("green_mean", "real"),
+              ("blue_mean", "real"), *((("ndvi_mean", "real"),) if ndvi is not None else ()),
+              ("brightness", "real"), ("exg", "real"), ("saturation", "real"),
+              ("texture", "real"), *((name, "text") for name in CLASS_TEXT_FIELDS[:4]),
+              ("score", "real"), *((name, "text") for name in CLASS_TEXT_FIELDS[4:])]
+    rows, classified = {}, {}
+    for unit in range(1, units + 1):
+        mean = [float(v) for v in means[unit - 1]]
+        unit_ndvi = None if ndvi is None else ndvi[unit - 1]
+        features = unit_features(mean, stds[unit - 1], unit_ndvi, float(areas[unit - 1]))
+        code, score, rule_id = classify(features, rules)
+        item = BY_CODE[code]
+        classified.setdefault(code, [0, 0.0])
+        classified[code][0] += 1
+        classified[code][1] += float(areas[unit - 1])
+        rows[unit] = {
+            "pixel_count": int(counts[unit]), "area_plan_m2": float(areas[unit - 1]),
+            "segment_count": int(segments[unit]), "red_mean": mean[0],
+            "green_mean": mean[1], "blue_mean": mean[2],
+            **({"ndvi_mean": unit_ndvi} if ndvi is not None else {}),
+            **{name: round(features[name], 4)
+               for name in ("brightness", "exg", "saturation", "texture")},
+            "pays_code": code, "pays_lib": item.label, "pays_grp": GROUPS[item.group],
+            "pays_detail": None, "score": score, "statut": "proposé", "regle": rule_id,
+            "provenance": rules.provenance(),
+        }
+    classification = {
+        "fields": [*CLASS_TEXT_FIELDS[:4], "score", *CLASS_TEXT_FIELDS[4:]],
+        "rules": {"name": rules.name, "version": rules.version, "status": rules.status,
+                  "file": str(rules_path) if rules_path else "config/obia_rules.json",
+                  "sha256": rules.sha256},
+        "status": "proposé",
+        "score": "marge au seuil le plus juste, rapportée à l'échelle (0..1) ; "
+                 "pas une probabilité",
+        "by_code": {code: {"units": n, "area_plan_m2": area, "label": BY_CODE[code].label}
+                    for code, (n, area) in sorted(classified.items())},
+    }
     control.checkpoint(60)
 
     run = Path(tempfile.mkdtemp(prefix="delineation_", dir=parent))
@@ -265,7 +314,7 @@ def persist_delineation(
         control.checkpoint(75)
 
         vector_path = run / "delineation.gpkg"
-        polygons = _write_units(vector_path, regions, grid, stats, ndvi)
+        polygons = _write_units(vector_path, regions, grid, fields, rows)
         if polygons != units:
             raise RuntimeError(
                 f"{polygons} polygones pour {units} unités : une unité n'est pas d'un seul tenant.")
@@ -287,6 +336,7 @@ def persist_delineation(
                                  "max": float(areas.max())},
             },
             "ndvi": ndvi_report,
+            "classification": classification,
             "area_method": "plane, surface projetée 2D dans le SCR de la grille "
                            "(pixels fois surface d'un pixel)",
             "regions_sha256": io._sha256(raster_path),

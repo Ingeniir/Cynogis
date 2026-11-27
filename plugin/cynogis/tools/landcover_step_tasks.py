@@ -71,6 +71,7 @@ def _run_delineation(step: DelineateLandcover, control) -> dict[str, Any]:
         output_parent=step.output_parent,
         config=step.config,
         control=control,
+        rules_path=step.rules_path,
     )
 
 

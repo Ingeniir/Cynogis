@@ -52,7 +52,8 @@ from .outputs import output_dir
 
 MAX_CATEGORIES = 60
 MAX_VALUES = 100_000
-GROUP_COLORS = {"1": "#d7191c", "2": "#ffd92f", "3": "#1a9641", "4": "#35978f", "5": "#2166ac"}
+GROUP_COLORS = {"0": "#cccccc", "1": "#d7191c", "2": "#ffd92f", "3": "#1a9641",
+                "4": "#35978f", "5": "#2166ac"}
 # QGIS >= 3.26 / 4.x : Qgis.LabelPlacement ; avant : QgsPalLayerSettings.Placement
 _PLACEMENT = getattr(Qgis, "LabelPlacement", None) or QgsPalLayerSettings.Placement
 PLACEMENTS = {"centre": _PLACEMENT.OverPoint, "autour_du_point": _PLACEMENT.AroundPoint,

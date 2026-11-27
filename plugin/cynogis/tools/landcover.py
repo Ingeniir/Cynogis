@@ -34,6 +34,7 @@ from ..core.landcover import (
     validate_nir_band,
     validate_rgb_bands,
 )
+from ..core.landcover_classify import load_rules
 from ..core.registry import Level, tool
 from ..core.schema import Param
 from .common import (
@@ -607,6 +608,11 @@ def _ellipsoidal_total(layer) -> tuple[float, str]:
         "Surface minimale de cartographie en m² : une unité plus petite rejoint sa "
         "voisine la plus proche en couleur ; 0 désactive.",
         required=False, default=500.0, minimum=0),
+    "rules_file": Param(
+        "string",
+        "Chemin absolu facultatif d'un fichier JSON de règles de classification (même "
+        "format que config/obia_rules.json du plugin) ; omis : règles livrées.",
+        required=False),
 })
 def delineate_landcover(
     preparation_directory: str,
@@ -616,6 +622,7 @@ def delineate_landcover(
     smoothing_m: float = 2.0,
     color_distance_max: float = 15.0,
     min_mapping_area_m2: float = 500.0,
+    rules_file: str | None = None,
 ) -> Steps:
     """Délimite des unités homogènes à partir d'une préparation OBIA, via un job.
 
@@ -624,7 +631,9 @@ def delineate_landcover(
     dossier sous <projet>/mcp_outputs/obia/ (repli ~/.cynogis/mcp_outputs/obia/).
     Produit regions.tif, delineation.gpkg (un polygone par unité) et delineation.json,
     puis ajoute la couche des unités au groupe « Cynogis ». Les unités sont des zones
-    homogènes en couleur, pas des classes d'occupation du sol. Surfaces : plane
+    homogènes en couleur, chacune avec une classe PROPOSÉE par des règles déterministes
+    (pays_code : grand poste de la nomenclature ou 0 Indéterminé, score qui n'est pas
+    une probabilité, statut « proposé », règle et provenance). Surfaces : plane
     projetée 2D par unité (area_plan_m2) et total ellipsoïdal de référence. Si la
     préparation a une bande PIR (nir_band), champ ndvi_mean : NDVI moyen par unité,
     relatif (valeurs brutes de l'image, pas des réflectances). Limites du moteur : un
@@ -635,6 +644,13 @@ def delineate_landcover(
                                    min_mapping_area_m2=min_mapping_area_m2)
     except ValueError as exc:
         raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+    rules_path = None if rules_file is None else Path(rules_file).expanduser()
+    if rules_path is not None and not rules_path.is_absolute():
+        raise ToolError(ErrorCode.INVALID_PARAMS, "rules_file doit être un chemin absolu.")
+    try:
+        rules = load_rules(rules_path)           # refus anticipé d'un fichier invalide
+    except (OSError, ValueError) as exc:
+        raise ToolError(ErrorCode.INVALID_PARAMS, f"rules_file : {exc}") from exc
     segment_step, warnings = _build_segmentation_step(
         preparation_directory=preparation_directory,
         target_segment_area_m2=target_segment_area_m2,
@@ -659,6 +675,7 @@ def delineate_landcover(
         features_directory=features_dir,
         output_parent=parent,
         config=config,
+        rules_path=rules_path,
     )
     report = yield step
 
@@ -666,10 +683,12 @@ def delineate_landcover(
     layer = add_to_project(directory / "delineation.gpkg", f"Unités OBIA {report['run_id']}")
     total, method = _ellipsoidal_total(layer)
     diagnostics = report["diagnostics"]
+    by_code = report["classification"]["by_code"]
     warnings = [
         *warnings,
-        "Unités homogènes en couleur, non classées : ce ne sont pas des habitats ni des "
-        "classes d'occupation du sol. Contrôle visuel et terrain indispensables.",
+        f"Classes PROPOSÉES par des règles automatiques ({rules.provenance()}) : grands "
+        "postes seulement, à valider visuellement et sur le terrain avant tout usage "
+        "réglementaire ; le score n'est pas une probabilité.",
         "Limites en marches d'escalier sur la grille du raster, non simplifiées.",
         "Paramètres de fusion expérimentaux, pas une validation terrain.",
     ]
@@ -681,6 +700,13 @@ def delineate_landcover(
         if ndvi["units_without_ndvi"]:
             warnings.append(f"{ndvi['units_without_ndvi']} unités sans NDVI défini "
                             "(PIR + rouge nul sur tous leurs pixels).")
+    if "0" in by_code:
+        undetermined = by_code["0"]
+        warnings.append(f"{undetermined['units']} unités « Indéterminé » "
+                        f"({undetermined['area_plan_m2'] / 10_000:.2f} ha) : à classer.")
+    if report["ndvi"] is None:
+        warnings.append("Sans bande PIR : l'eau n'est jamais proposée (ombres et eau se "
+                        "confondent en RGB) ; préparer avec nir_band si l'image en a une.")
     if diagnostics["isolated_small_units"]:
         warnings.append(
             f"{diagnostics['isolated_small_units']} unités isolées restent plus petites "
