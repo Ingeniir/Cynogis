@@ -1,0 +1,67 @@
+"""Indicateurs de qualité d'une classification OBIA contre une référence de contrôle.
+
+Pur Python. Entrée : surfaces d'intersection (m²) par couple (classe proposée, classe de
+référence), mesurées ailleurs (intersections réelles). La référence sert de CONTRÔLE,
+jamais d'entrée de la classification.
+
+Les unités « Indéterminé » (code 0) ne sont ni justes ni fausses : leur surface est
+rapportée à part (part non classée) et exclue du taux d'accord, qui porte sur la surface
+classée et comparable.
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+
+UNDETERMINED = "0"
+
+
+def group_of(code: str) -> str:
+    """Grand poste d'un code de nomenclature : « 2.1.1 » → « 2 », « 0 » → « 0 »."""
+    return str(code).strip().split(".")[0]
+
+
+def confusion_metrics(matrix: Mapping[tuple[str, str], float]) -> dict:
+    """Taux d'accord, précision et rappel par classe, kappa, à partir des surfaces.
+
+    matrix : {(classe proposée, classe de référence): surface m²}. Classes proposées
+    « 0 » : part non classée, hors du calcul d'accord.
+    """
+    classified = {key: area for key, area in matrix.items()
+                  if key[0] != UNDETERMINED and area > 0}
+    undetermined = math.fsum(area for (pred, _), area in matrix.items()
+                             if pred == UNDETERMINED and area > 0)
+    total = math.fsum(classified.values())
+    classes = sorted({c for key in classified for c in key})
+    predicted = {c: math.fsum(a for (p, _), a in classified.items() if p == c)
+                 for c in classes}
+    reference = {c: math.fsum(a for (_, r), a in classified.items() if r == c)
+                 for c in classes}
+    agreed = math.fsum(classified.get((c, c), 0.0) for c in classes)
+    overall = agreed / total if total else None
+    expected = (math.fsum(predicted[c] * reference[c] for c in classes) / total ** 2
+                if total else None)
+    kappa = (None if overall is None or expected is None or expected == 1
+             else (overall - expected) / (1 - expected))
+    per_class = {
+        c: {
+            "predicted_m2": predicted[c],
+            "reference_m2": reference[c],
+            "agreement_m2": classified.get((c, c), 0.0),
+            # précision (« user's accuracy ») : part de la surface proposée c qui est c ;
+            # rappel (« producer's accuracy ») : part de la référence c retrouvée.
+            "precision": classified.get((c, c), 0.0) / predicted[c] if predicted[c] else None,
+            "recall": classified.get((c, c), 0.0) / reference[c] if reference[c] else None,
+        }
+        for c in classes
+    }
+    compared = total + undetermined
+    return {
+        "compared_m2": compared,
+        "classified_m2": total,
+        "undetermined_m2": undetermined,
+        "undetermined_share": undetermined / compared if compared else None,
+        "overall_agreement": overall,
+        "kappa": kappa,
+        "per_class": per_class,
+    }
