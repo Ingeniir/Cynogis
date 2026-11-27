@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "name": "grands_postes",
-  "version": "1",
-  "status": "expérimental : seuils de départ calés sur l'extrait Saint-Pierre (0,5 m, RGB), à valider sur d'autres secteurs",
+  "version": "2",
+  "status": "expérimental : seuils calés sur Saint-Pierre (extrait 0,5 m et zone de 64 ha à 1 m, RGB), à valider sur d'autres secteurs",
   "date": "2026-11-27",
-  "description": "Classification déterministe des unités OBIA en grands postes de la nomenclature. Règles évaluées dans l'ordre, la première satisfaite l'emporte. Règles « _pir » : seulement si la préparation a une bande PIR ; règles « _rgb » : repli sans PIR. Aucune règle : 0 Indéterminé. Les zones humides (4) ne sont jamais proposées, ni l'eau (5) sans bande PIR : ombres et eau se confondent en RGB. « bati_mixte_rgb » : mosaïque de toits et de jardins (forte texture, couleurs peu saturées).",
+  "description": "Classification déterministe des unités OBIA en grands postes de la nomenclature. Règles évaluées dans l'ordre, la première satisfaite l'emporte. Règles « _pir » : seulement si la préparation a une bande PIR ; règles « _rgb » : repli sans PIR. Aucune règle : 0 Indéterminé. Les zones humides (4) ne sont jamais proposées, ni l'eau (5) sans bande PIR : ombres et eau se confondent en RGB. « bati_mixte_rgb » : mosaïque de toits et de jardins (forte texture, couleurs peu saturées, peu de vert). La texture baisse quand la résolution de travail augmente (moyenne par blocs) : seuils de texture choisis pour 0,5 et 1 m ; au-delà, recaler. v2 (2026-11-27) : boisé sombre et ombragé des ravines (texture ≥ 14 au lieu de 20, luminosité ≤ 77 au lieu de 80, pour ne pas prendre la canne sombre) ; bâti mixte à 1 m (texture ≥ 28 au lieu de 38, excès de vert ≤ 0,08).",
   "default_code": "0",
   "scales": {
     "brightness": 50,
@@ -25,15 +25,15 @@
      "all": [{"feature": "ndvi_mean", "max": 0.12}, {"feature": "saturation", "max": 0.3},
              {"feature": "brightness", "min": 90}]},
     {"id": "arbore_rgb", "code": "3", "only_without": ["ndvi_mean"],
-     "all": [{"feature": "exg", "min": 0.06}, {"feature": "brightness", "max": 80},
-             {"feature": "texture", "min": 20}]},
+     "all": [{"feature": "exg", "min": 0.06}, {"feature": "brightness", "max": 77},
+             {"feature": "texture", "min": 14}]},
     {"id": "agricole_rgb", "code": "2", "only_without": ["ndvi_mean"],
      "all": [{"feature": "exg", "min": 0.1}, {"feature": "brightness", "min": 74}]},
     {"id": "artificialise_rgb", "code": "1", "only_without": ["ndvi_mean"],
      "all": [{"feature": "exg", "max": 0.03}, {"feature": "saturation", "max": 0.25},
              {"feature": "brightness", "min": 110}]},
     {"id": "bati_mixte_rgb", "code": "1", "only_without": ["ndvi_mean"],
-     "all": [{"feature": "texture", "min": 38}, {"feature": "saturation", "max": 0.22},
-             {"feature": "brightness", "min": 85}]}
+     "all": [{"feature": "texture", "min": 28}, {"feature": "saturation", "max": 0.26},
+             {"feature": "exg", "max": 0.08}, {"feature": "brightness", "min": 85}]}
   ]
 }
