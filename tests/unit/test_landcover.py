@@ -8,6 +8,8 @@ from cynogis.core.landcover import (
     DelineationConfig,
     PreparationConfig,
     aoi_window,
+    coarse_window,
+    resampling_factor,
     resolve_output_parent,
     validate_nir_band,
     validate_rgb_bands,
@@ -97,6 +99,7 @@ def test_preparation_default_limit():
     assert config.to_dict() == {
         "validity_policy": "respect_source_masks",
         "max_pixels": 1_000_000,
+        "working_resolution_m": None,
     }
 
 
@@ -233,3 +236,65 @@ def test_output_parent_case_variant_on_windows(root):
 def test_output_root_must_be_absolute():
     with pytest.raises(ValueError, match="absolu"):
         resolve_output_parent(None, Path("relatif"))
+
+
+@pytest.mark.parametrize(("working", "native", "factor"), [
+    (None, 0.5, 1), (0.5, 0.5, 1), (2, 0.5, 4), (2.0000001, 0.5, 4), (1.5, 0.5, 3),
+    (10, 0.5, 20),
+])
+def test_resampling_factor(working, native, factor):
+    assert resampling_factor(working, native) == factor
+
+
+@pytest.mark.parametrize(("working", "message"), [
+    (1.2, "multiple entier"), (0.2, "multiple entier"), (10.5, "au plus 20"),
+    (0, "strictement positif"), (True, "nombre"), (float("nan"), "fini"),
+])
+def test_resampling_factor_rejects(working, message):
+    with pytest.raises(ValueError, match=message):
+        resampling_factor(working, 0.5)
+
+
+def test_preparation_working_resolution_validated():
+    assert PreparationConfig(validity_policy="respect_source_masks",
+                             working_resolution_m=2.0).working_resolution_m == 2.0
+    with pytest.raises(ValueError, match="working_resolution_m"):
+        PreparationConfig(validity_policy="respect_source_masks", working_resolution_m=-1)
+
+
+@pytest.mark.parametrize(("native", "factor", "expected"), [
+    ((0, 0, 4, 4), 1, (0, 0, 4, 4)),
+    ((0, 0, 4, 4), 2, (0, 0, 2, 2)),
+    ((3, 5, 4, 2), 4, (0, 1, 2, 1)),      # colonnes 3..6 → blocs 0..1 ; lignes 5..6 → 1
+    ((1, 1, 1, 1), 3, (0, 0, 1, 1)),
+])
+def test_coarse_window(native, factor, expected):
+    assert coarse_window(*native, factor) == expected
+
+
+def test_block_mean_valid_pixels_only():
+    np = pytest.importorskip("numpy")
+    from cynogis.landcover_processing.resample import block_mean
+
+    bands = np.array([
+        [[10, 20, 255, 0], [30, 40, 255, 0]],
+        [[1, 2, 3, 4], [5, 6, 7, 8]],
+    ], dtype=np.uint8)
+    valid = np.array([[True, True, False, True], [True, True, False, False]])
+    means, ok = block_mean(bands, valid, 2)
+    # Bloc gauche : 4 pixels valides ; bloc droit : 1 valide sur 4 (< 50 %) → invalide,
+    # mais la valeur 255 (NoData) n'entre pas dans sa moyenne.
+    assert means[:, 0, 0].tolist() == [25, 4] and ok.tolist() == [[True, False]]
+    assert means[:, 0, 1].tolist() == [0, 4]
+    with pytest.raises(ValueError, match="incompatibles"):
+        block_mean(bands, valid, 3)
+
+
+def test_doctest_du_reechantillonnage():
+    pytest.importorskip("numpy")
+    import doctest
+
+    from cynogis.landcover_processing import resample
+
+    result = doctest.testmod(resample)
+    assert result.attempted > 0 and result.failed == 0
