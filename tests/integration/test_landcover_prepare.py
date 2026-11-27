@@ -237,6 +237,47 @@ def test_pixel_limit_is_enforced(sample):
         _run(sample, config=config)
 
 
+def test_four_band_orthophoto_uses_declared_rgb_bands(tmp_path):
+    # Orthophoto RGB + PIR : la bande 4 est ignorée, l'ordre RGB est respecté.
+    source = tmp_path / "rgbi.tif"
+    output = tmp_path / "outputs"
+    output.mkdir()
+    values = np.stack([np.full((4, 4), v, np.uint8) for v in (10, 20, 30, 200)])
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), 4, 4, 4, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_crs())
+        for index in range(4):
+            dataset.GetRasterBand(index + 1).WriteArray(values[index])
+    finally:
+        dataset.Close()
+
+    report = _run(
+        {"source": source, "output": output,
+         "wkb": _wkb(_rectangle(341000, 7642398, 341002, 7642400))},
+        rgb_bands=[3, 2, 1],
+    )
+
+    image = _read(Path(report["output_directory"]) / "image_rgb.tif")
+    np.testing.assert_array_equal(image, values[[2, 1, 0]])
+    assert [b["band"] for b in report["source"]["bands"]] == [3, 2, 1]
+
+
+def test_two_band_raster_is_rejected(tmp_path):
+    source = tmp_path / "two.tif"
+    output = tmp_path / "outputs"
+    output.mkdir()
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), 4, 4, 2, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_crs())
+    finally:
+        dataset.Close()
+    with pytest.raises(ValueError, match="au moins trois bandes"):
+        _run({"source": source, "output": output,
+              "wkb": _wkb(_rectangle(341000, 7642398, 341002, 7642400))})
+
+
 def test_only_aoi_window_is_read_and_limited(sample):
     # Raster 4x4 (16 px) au-delà de max_pixels=4 ; le périmètre ne couvre que
     # les pixels (lignes 2-3, colonnes 1-2) : seule cette fenêtre est lue.

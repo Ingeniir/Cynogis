@@ -320,8 +320,8 @@ def _build_preparation_step(
     if inspection.data["requires_metric_working_crs"]:
         _reject("Cette préparation exige un SCR projeté exprimé en mètres.")
 
-    if raster.bandCount() != 3:
-        _reject("Cette préparation exige exactement trois bandes raster.")
+    if raster.bandCount() < 3:
+        _reject("Cette préparation exige au moins trois bandes raster.")
 
     geometry = _read_aoi_geometry(aoi, aoi_feature_id)
     # Même fenêtre que prepare.py : seule l'emprise du périmètre est lue.
@@ -355,6 +355,13 @@ def _build_preparation_step(
         "peut exclure un pixel sans prouver une absence réelle de donnée.",
         "Préparation uniquement : aucune segmentation ni classification.",
     ]
+
+    ignored = sorted(set(range(1, raster.bandCount() + 1)) - set(bands))
+    if ignored:
+        warnings.append(
+            f"Bandes {ignored} non utilisées (ex. proche infrarouge) : "
+            "seules les bandes RGB déclarées sont préparées."
+        )
 
     if inspection.data["aoi"]["extends_outside_raster_extent"]:
         warnings.append(
@@ -396,7 +403,8 @@ def _build_preparation_step(
     ),
     "rgb_bands": Param(
         "array",
-        "Trois indices distincts dans l'ordre rouge, vert, bleu.",
+        "Trois indices distincts dans l'ordre rouge, vert, bleu, parmi les "
+        "bandes du raster (ex. [1, 2, 3] pour une orthophoto RGB + PIR).",
         items="integer",
     ),
     "validity_policy": Param(
@@ -416,7 +424,9 @@ def prepare_landcover_inputs(
 ) -> Steps:
     """Prépare les entrées OBIA dans un nouveau dossier, sans segmentation.
 
-    GeoTIFF local à trois bandes, de taille quelconque : seule la fenêtre
+    GeoTIFF local d'au moins trois bandes (une orthophoto 4 bandes RGB + PIR
+    est acceptée, seules les bandes rgb_bands sont préparées), de taille
+    quelconque : seule la fenêtre
     couvrant l'emprise du périmètre est lue, limitée à un million de pixels
     (≈ 25 ha à 0,5 m). Les sorties sont sur la grille de cette fenêtre.
     Le périmètre doit déjà partager le SCR projeté métrique du raster.
