@@ -10,6 +10,11 @@ delineation.json, publié en dernier comme marqueur de succès.
 Les unités sont des zones homogènes en couleur, pas des classes d'occupation du sol.
 Surface : comptage de pixels fois surface d'un pixel, dans le SCR projeté de la grille
 (surface plane projetée 2D) ; égale à l'aire des polygones produits.
+
+NDVI : si la préparation contient image_nir.tif, champ ndvi_mean par unité = moyenne
+des NDVI pixel (PIR - R) / (PIR + R) calculés sur les valeurs brutes 8 bits de
+l'orthophoto (pas des réflectances) : indicateur relatif, comparable au sein d'une
+même image seulement.
 """
 from __future__ import annotations
 
@@ -68,7 +73,28 @@ def _load_features(feat: Path, before: dict):
     return manifest, arrays[0], arrays[1]
 
 
-def _write_units(path: Path, regions, grid: dict, stats: dict) -> int:
+def unit_ndvi_means(red, nir, regions, units: int):
+    """NDVI moyen de chaque unité 1..units : moyenne des NDVI pixel (nir - red) / (nir + red).
+
+    red, nir : tableaux (H, W) de valeurs brutes ; regions : (H, W) entiers, 0 hors analyse.
+    Pixels où nir + red = 0 exclus (NDVI indéfini). Retour : (liste de float ou None
+    par unité, nombre de pixels exclus).
+    """
+    import numpy as np
+
+    red = np.asarray(red, dtype=np.float64)
+    nir = np.asarray(nir, dtype=np.float64)
+    total = red + nir
+    inside = regions > 0
+    usable = inside & (total > 0)
+    ndvi = (nir[usable] - red[usable]) / total[usable]
+    sums = np.bincount(regions[usable], weights=ndvi, minlength=units + 1)[1:units + 1]
+    counts = np.bincount(regions[usable], minlength=units + 1)[1:units + 1]
+    means = [float(t / n) if n else None for t, n in zip(sums, counts, strict=True)]
+    return means, int(inside.sum() - usable.sum())
+
+
+def _write_units(path: Path, regions, grid: dict, stats: dict, ndvi=None) -> int:
     """Vectorise regions dans un GeoPackage neuf ; renvoie le nombre de polygones."""
     from osgeo import gdal, ogr, osr
 
@@ -96,7 +122,8 @@ def _write_units(path: Path, regions, grid: dict, stats: dict) -> int:
         for name, kind in (("unit_id", ogr.OFTInteger64), ("pixel_count", ogr.OFTInteger64),
                            ("area_plan_m2", ogr.OFTReal), ("segment_count", ogr.OFTInteger),
                            ("red_mean", ogr.OFTReal), ("green_mean", ogr.OFTReal),
-                           ("blue_mean", ogr.OFTReal)):
+                           ("blue_mean", ogr.OFTReal),
+                           *((("ndvi_mean", ogr.OFTReal),) if ndvi is not None else ())):
             io._check(layer.CreateField(ogr.FieldDefn(name, kind)), f"champ {name}")
         # La bande sert de masque : 0 (hors analyse) n'est pas vectorisé ; 4 voisins.
         io._check(gdal.Polygonize(band, band, layer, 0, [], callback=None), "vectorisation")
@@ -115,6 +142,8 @@ def _write_units(path: Path, regions, grid: dict, stats: dict) -> int:
             feature.SetField("segment_count", segments)
             for name, value in zip(("red_mean", "green_mean", "blue_mean"), mean, strict=True):
                 feature.SetField(name, value)
+            if ndvi is not None and ndvi[unit - 1] is not None:
+                feature.SetField("ndvi_mean", ndvi[unit - 1])  # None : champ laissé NULL
             io._check(layer.SetFeature(feature), "mise à jour d'une unité")
             polygons += 1
         io._check(layer.CommitTransaction(), "fin de transaction")
@@ -202,6 +231,29 @@ def persist_delineation(
         for unit in range(1, units + 1)
     }
     areas = np.array([value[1] for value in stats.values()])
+
+    ndvi, ndvi_report = None, None
+    nir_path = prep / "image_nir.tif"
+    if nir_path.is_file():
+        before["nir"] = io._sha256(nir_path)
+        nir, nir_grid, nir_masks, _ = io._read_raster(nir_path, bands=1, data_type=gdal.GDT_Byte)
+        rgb, rgb_grid, _, _ = io._read_raster(prep / "image_rgb.tif", bands=3,
+                                              data_type=gdal.GDT_Byte)
+        io._same_grid(nir_grid, grid)
+        io._same_grid(rgb_grid, grid)
+        if not np.all(nir_masks[0][mask]):
+            raise ValueError("image_nir.tif masque des pixels du masque d'analyse.")
+        ndvi, undefined = unit_ndvi_means(rgb[..., 0], nir, regions, units)
+        known = [v for v in ndvi if v is not None]
+        ndvi_report = {
+            "field": "ndvi_mean",
+            "formula": "mean over unit pixels of (NIR - R) / (NIR + R)",
+            "values": "raw 8-bit digital numbers, not reflectance: relative index",
+            "undefined_pixels": undefined,
+            "units_without_ndvi": units - len(known),
+            "unit_ndvi": ({"min": min(known), "median": float(np.median(known)),
+                           "max": max(known)} if known else None),
+        }
     control.checkpoint(60)
 
     run = Path(tempfile.mkdtemp(prefix="delineation_", dir=parent))
@@ -216,7 +268,7 @@ def persist_delineation(
         control.checkpoint(75)
 
         vector_path = run / "delineation.gpkg"
-        polygons = _write_units(vector_path, regions, grid, stats)
+        polygons = _write_units(vector_path, regions, grid, stats, ndvi)
         if polygons != units:
             raise RuntimeError(
                 f"{polygons} polygones pour {units} unités : une unité n'est pas d'un seul tenant.")
@@ -237,6 +289,7 @@ def persist_delineation(
                 "unit_area_m2": {"min": float(areas.min()), "median": float(np.median(areas)),
                                  "max": float(areas.max())},
             },
+            "ndvi": ndvi_report,
             "area_method": "plane, surface projetée 2D dans le SCR de la grille "
                            "(pixels fois surface d'un pixel)",
             "regions_sha256": io._sha256(raster_path),
@@ -248,7 +301,10 @@ def persist_delineation(
                        encoding="utf-8")
         if io._read_json(tmp) != report:
             raise RuntimeError("Le manifeste de délimitation n'est pas relu à l'identique.")
-        if _snapshot(prep, seg, feat) != before:
+        after = _snapshot(prep, seg, feat)
+        if "nir" in before:
+            after["nir"] = io._sha256(nir_path)
+        if after != before:
             raise RuntimeError("Les sources ont changé pendant la délimitation.")
         control.checkpoint(99)
         tmp.replace(run / "delineation.json")
