@@ -271,3 +271,56 @@ def test_real_sans_pir_pas_de_ndvi(case):
         assert layer.GetLayerDefn().GetFieldIndex("ndvi_mean") == -1
     finally:
         dataset = None
+
+
+# --- Classification proposée --------------------------------------------------------------
+def _fields(run):
+    dataset = ogr.Open(str(run / "delineation.gpkg"))
+    try:
+        layer = dataset.GetLayerByName(delineate.LAYER_NAME)
+        names = [layer.GetLayerDefn().GetFieldDefn(i).GetName()
+                 for i in range(layer.GetLayerDefn().GetFieldCount())]
+        rows = [{name: f.GetField(name) for name in names} for f in layer]
+        return names, rows
+    finally:
+        dataset = None
+
+
+def test_real_classification_proposee(case):
+    from cynogis.core.landscape import BY_CODE, GROUPS
+
+    report = _delineate(case)
+    names, rows = _fields(Path(report["output_directory"]))
+    assert {"pays_code", "pays_lib", "pays_grp", "pays_detail", "score", "statut",
+            "regle", "provenance", "brightness", "exg", "saturation", "texture"} <= set(names)
+    classification = report["classification"]
+    assert classification["rules"]["name"] == "grands_postes"
+    assert len(classification["rules"]["sha256"]) == 64
+    for row in rows:
+        item = BY_CODE[row["pays_code"]]
+        assert row["pays_lib"] == item.label and row["pays_grp"] == GROUPS[item.group]
+        assert row["statut"] == "proposé" and row["pays_detail"] is None
+        assert "expérimental" in row["provenance"]
+        if row["pays_code"] == "0":
+            assert row["score"] is None and row["regle"] is None
+        else:
+            assert 0 <= row["score"] <= 1 and row["regle"]
+    by_code = classification["by_code"]
+    assert sum(v["units"] for v in by_code.values()) == len(rows)
+    assert sum(v["area_plan_m2"] for v in by_code.values()) == pytest.approx(
+        report["diagnostics"]["analysis_area_m2"])
+
+
+def test_real_regles_personnalisees(case, tmp_path):
+    rules = tmp_path / "regles.json"
+    rules.write_text(json.dumps({
+        "schema_version": 1, "name": "tout_artificialise", "version": "2", "status": "essai",
+        "default_code": "0", "scales": {"brightness": 50},
+        "rules": [{"id": "tout", "code": "1", "all": [{"feature": "brightness", "min": 0}]}],
+    }), encoding="utf-8")
+    report = _delineate(case, rules_path=rules)
+    _, rows = _fields(Path(report["output_directory"]))
+    assert {row["pays_code"] for row in rows} == {"1"}
+    assert {row["regle"] for row in rows} == {"tout"}
+    assert report["classification"]["rules"]["file"] == str(rules)
+    assert list(report["classification"]["by_code"]) == ["1"]

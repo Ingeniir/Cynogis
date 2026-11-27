@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "name": "grands_postes",
+  "version": "1",
+  "status": "expérimental : seuils de départ calés sur l'extrait Saint-Pierre (0,5 m, RGB), à valider sur d'autres secteurs",
+  "date": "2026-11-27",
+  "description": "Classification déterministe des unités OBIA en grands postes de la nomenclature. Règles évaluées dans l'ordre, la première satisfaite l'emporte. Règles « _pir » : seulement si la préparation a une bande PIR ; règles « _rgb » : repli sans PIR. Aucune règle : 0 Indéterminé. Les zones humides (4) ne sont jamais proposées, ni l'eau (5) sans bande PIR : ombres et eau se confondent en RGB. « bati_mixte_rgb » : mosaïque de toits et de jardins (forte texture, couleurs peu saturées).",
+  "default_code": "0",
+  "scales": {
+    "brightness": 50,
+    "exg": 0.1,
+    "blue_ratio": 0.05,
+    "saturation": 0.2,
+    "texture": 20,
+    "ndvi_mean": 0.2
+  },
+  "rules": [
+    {"id": "eau_pir", "code": "5",
+     "all": [{"feature": "ndvi_mean", "max": 0.0}, {"feature": "brightness", "max": 120}]},
+    {"id": "arbore_pir", "code": "3",
+     "all": [{"feature": "ndvi_mean", "min": 0.35}, {"feature": "texture", "min": 25}]},
+    {"id": "vegetation_basse_pir", "code": "2",
+     "all": [{"feature": "ndvi_mean", "min": 0.2}, {"feature": "texture", "max": 25}]},
+    {"id": "artificialise_pir", "code": "1",
+     "all": [{"feature": "ndvi_mean", "max": 0.12}, {"feature": "saturation", "max": 0.3},
+             {"feature": "brightness", "min": 90}]},
+    {"id": "arbore_rgb", "code": "3", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "exg", "min": 0.06}, {"feature": "brightness", "max": 80},
+             {"feature": "texture", "min": 20}]},
+    {"id": "agricole_rgb", "code": "2", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "exg", "min": 0.1}, {"feature": "brightness", "min": 74}]},
+    {"id": "artificialise_rgb", "code": "1", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "exg", "max": 0.03}, {"feature": "saturation", "max": 0.25},
+             {"feature": "brightness", "min": 110}]},
+    {"id": "bati_mixte_rgb", "code": "1", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "texture", "min": 38}, {"feature": "saturation", "max": 0.22},
+             {"feature": "brightness", "min": 85}]}
+  ]
+}
