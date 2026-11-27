@@ -49,6 +49,7 @@ class LandcoverPreparationTask(QgsTask):
                 aoi_wkb=self.step.aoi_wkb,
                 aoi_crs_wkt=self.step.aoi_crs_wkt,
                 rgb_bands=list(self.step.rgb_bands),
+                nir_band=self.step.nir_band,
                 output_parent=self.step.output_parent,
                 config=self.step.config,
                 control=control,
