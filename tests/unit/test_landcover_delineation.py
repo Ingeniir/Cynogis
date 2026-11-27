@@ -11,10 +11,8 @@ from cynogis.core.jobs import (
 from cynogis.core.landcover import DelineationConfig
 from cynogis.core.landcover_execution import (
     LANDCOVER_CANCELLED,
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 
 ABS = Path(__file__).resolve().parent
@@ -46,8 +44,8 @@ def test_etapes_chemins_absolus():
 
 
 @pytest.mark.parametrize(("control", "error"), [
-    (FeatureExtractionControl, FeatureExtractionCancelledError),
-    (DelineationControl, DelineationCancelledError),
+    (LandcoverControl, LandcoverCancelledError),
+    (LandcoverControl, LandcoverCancelledError),
 ])
 def test_annulation_specifique(control, error):
     received = []

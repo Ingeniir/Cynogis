@@ -6,10 +6,8 @@ import pytest
 
 from cynogis.core.landcover import PreparationConfig
 from cynogis.core.landcover_execution import (
-    PreparationCancelledError,
-    PreparationControl,
-    SegmentationCancelledError,
-    SegmentationControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 
 np = pytest.importorskip("numpy")
@@ -407,7 +405,7 @@ def test_preparation_reports_progress(sample):
 
     report = _run(
         sample,
-        control=PreparationControl(on_progress=received.append),
+        control=LandcoverControl(on_progress=received.append),
     )
 
     assert received == [
@@ -449,12 +447,12 @@ def test_cancellation_cleans_own_outputs(sample, cancel_at):
         if value >= cancel_at:
             cancelled.set()
 
-    control = PreparationControl(
+    control = LandcoverControl(
         on_progress=progress,
         is_cancelled=cancelled.is_set,
     )
 
-    with pytest.raises(PreparationCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run(sample, control=control)
 
     assert received[-1] == float(cancel_at)
@@ -475,7 +473,7 @@ def test_progress_error_also_cleans_outputs(sample):
     with pytest.raises(RuntimeError, match="Notification impossible"):
         _run(
             sample,
-            control=PreparationControl(on_progress=progress),
+            control=LandcoverControl(on_progress=progress),
         )
 
     assert sentinel.read_text(encoding="utf-8") == "conserver"
@@ -486,10 +484,10 @@ def test_already_cancelled_preparation_creates_no_output(sample):
     cancelled = Event()
     cancelled.set()
 
-    with pytest.raises(PreparationCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run(
             sample,
-            control=PreparationControl(
+            control=LandcoverControl(
                 is_cancelled=cancelled.is_set,
             ),
         )
@@ -515,7 +513,7 @@ def test_cleanup_failure_after_cancellation_is_reported(sample, monkeypatch):
     def failing_cleanup(_path):
         raise PermissionError("Suppression bloquée pour le test")
 
-    control = PreparationControl(
+    control = LandcoverControl(
         on_progress=progress,
         is_cancelled=cancelled.is_set,
     )
@@ -532,7 +530,7 @@ def test_cleanup_failure_after_cancellation_is_reported(sample, monkeypatch):
 
         assert isinstance(
             caught.value.__cause__,
-            PreparationCancelledError,
+            LandcoverCancelledError,
         )
 
         residual_directories = [
@@ -558,14 +556,23 @@ def test_cleanup_failure_after_cancellation_is_reported(sample, monkeypatch):
                 real_rmtree(path)
 
 
-class _DerivedControl(PreparationControl):
-    """Sous-classe quelconque : refusée comme SegmentationControl."""
+class _DuckControl:
+    """Imite l'interface sans être un LandcoverControl : refusé avant toute lecture."""
+
+    def __init__(self, received, cancelled):
+        self.received, self.cancelled = received, cancelled
+
+    def checkpoint(self, value):
+        self.received.append(value)
+
+    def check_cancelled(self):
+        if self.cancelled:
+            raise LandcoverCancelledError("ne doit pas être levée")
 
 
 @pytest.mark.parametrize("already_cancelled", [False, True])
-@pytest.mark.parametrize("control_type", [SegmentationControl, _DerivedControl])
 def test_control_of_another_type_is_refused_before_reading(
-    sample, monkeypatch, control_type, already_cancelled
+    sample, monkeypatch, already_cancelled
 ):
     received = []
     original_source = sample["source"].read_bytes()
@@ -574,18 +581,12 @@ def test_control_of_another_type_is_refused_before_reading(
         raise AssertionError("aucune lecture attendue")
 
     monkeypatch.setattr(preparation, "_read_source", forbidden_read)
-    control = control_type(
-        on_progress=received.append,
-        is_cancelled=lambda: already_cancelled,
-    )
 
-    with pytest.raises(ValueError, match="PreparationControl") as caught:
-        _run(sample, control=control)
+    with pytest.raises(ValueError, match="LandcoverControl") as caught:
+        _run(sample, control=_DuckControl(received, already_cancelled))
 
-    # Refus de type, jamais converti en annulation de l'un ou l'autre type.
-    assert not isinstance(
-        caught.value, (PreparationCancelledError, SegmentationCancelledError)
-    )
+    # Refus de type, jamais converti en annulation.
+    assert not isinstance(caught.value, LandcoverCancelledError)
     assert received == []
     assert list(sample["output"].iterdir()) == []
     assert sample["source"].read_bytes() == original_source

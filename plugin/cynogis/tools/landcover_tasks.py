@@ -8,10 +8,7 @@ from typing import Any
 from qgis.core import QgsTask
 
 from ..core.jobs import Done, PrepareLandcover
-from ..core.landcover_execution import (
-    PreparationCancelledError,
-    PreparationControl,
-)
+from ..core.landcover_execution import LandcoverCancelledError, LandcoverControl
 
 
 class LandcoverPreparationTask(QgsTask):
@@ -34,9 +31,10 @@ class LandcoverPreparationTask(QgsTask):
 
     def run(self) -> bool:
         try:
-            control = PreparationControl(
+            control = LandcoverControl(
                 on_progress=self.setProgress,
-                is_cancelled=self.isCanceled
+                is_cancelled=self.isCanceled,
+                label="Préparation OBIA",
             )
             control.check_cancelled()
 
@@ -105,7 +103,7 @@ class LandcoverPreparationTask(QgsTask):
             # la production d'un résultat complet.
             self.done(
                 self.result,
-                PreparationCancelledError(
+                LandcoverCancelledError(
                     "Préparation OBIA annulée depuis QGIS."
                 ),
             )

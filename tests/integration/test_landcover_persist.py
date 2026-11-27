@@ -35,9 +35,8 @@ from skimage.measure import label  # noqa: E402
 
 from cynogis.core.landcover import PreparationConfig  # noqa: E402
 from cynogis.core.landcover_execution import (  # noqa: E402
-    PreparationControl,
-    SegmentationCancelledError,
-    SegmentationControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 from cynogis.landcover_processing import persist  # noqa: E402
 from cynogis.landcover_processing.prepare import prepare_native_inputs  # noqa: E402
@@ -641,15 +640,17 @@ report = persist_segmentation(preparation_directory=prep, output_parent=out)
 manifest = Path(report["output_directory"]) / "segmentation.json"
 assert json.loads(manifest.read_text(encoding="utf-8")) == report
 from cynogis.core.landcover_execution import (
-    SegmentationCancelledError, SegmentationControl)
+    LandcoverCancelledError,
+    LandcoverControl,
+)
 listing = sorted(p.name for p in out.iterdir())
 received = []
-control = SegmentationControl(on_progress=received.append,
+control = LandcoverControl(on_progress=received.append,
                               is_cancelled=lambda: bool(received) and received[-1] == 90)
 try:
     persist_segmentation(preparation_directory=prep, output_parent=out, control=control)
-except SegmentationCancelledError:
-    print("annulation SegmentationCancelledError")
+except LandcoverCancelledError:
+    print("annulation LandcoverCancelledError")
 assert sorted(p.name for p in out.iterdir()) == listing
 (prep / "analysis_mask.tif").write_bytes(b"pas un GeoTIFF")
 listing = sorted(p.name for p in out.iterdir())
@@ -676,7 +677,7 @@ def test_real_modes_d_exceptions_gdal(sample, mode, flag):
                          str(sample["out"]))
     assert result.returncode == 0, result.stderr[-2000:]
     assert "refus RuntimeError" in result.stdout
-    assert "annulation SegmentationCancelledError" in result.stdout
+    assert "annulation LandcoverCancelledError" in result.stdout
     assert f"exceptions {flag}" in result.stdout
     assert len(list(sample["out"].iterdir())) == 1
 
@@ -701,7 +702,7 @@ def test_real_import_du_plugin_sans_persist():
     assert "chargés []" in result.stdout
 
 
-# --- Contrôle coopératif (SegmentationControl) -------------------------------------------
+# --- Contrôle coopératif (LandcoverControl) -------------------------------------------
 CHECKPOINTS = [0, 10, 20, 25, 70, 75, 80, 85, 90, 95, 99]
 
 
@@ -717,7 +718,7 @@ class Recorder:
             self.cancelled = True
 
     def control(self):
-        return SegmentationControl(on_progress=self.progress,
+        return LandcoverControl(on_progress=self.progress,
                                    is_cancelled=lambda: self.cancelled)
 
 
@@ -747,10 +748,9 @@ def test_real_sans_controle_comportement_anterieur(sample):
     assert saved == report and report["status"] == "complete"
 
 
-@pytest.mark.parametrize("control", [PreparationControl(), object(), "x"],
-                         ids=["PreparationControl", "object", "str"])
+@pytest.mark.parametrize("control", [object(), "x"], ids=["object", "str"])
 def test_real_controle_de_type_incorrect(sample, control):
-    with pytest.raises(ValueError, match="SegmentationControl"):
+    with pytest.raises(ValueError, match="LandcoverControl"):
         _run(sample, control=control)
     assert list(sample["out"].iterdir()) == []
 
@@ -762,8 +762,8 @@ def test_double_annulation_initiale_sans_lecture(sample, monkeypatch):
     monkeypatch.setattr(persist, "_fingerprints", forbidden)
     monkeypatch.setattr(persist, "_load_inputs", forbidden)
     received = []
-    control = SegmentationControl(on_progress=received.append, is_cancelled=lambda: True)
-    with pytest.raises(SegmentationCancelledError):
+    control = LandcoverControl(on_progress=received.append, is_cancelled=lambda: True)
+    with pytest.raises(LandcoverCancelledError):
         _run(sample, control=control)
     assert received == [] and list(sample["out"].iterdir()) == []
 
@@ -774,7 +774,7 @@ def test_real_annulation_a_chaque_checkpoint(sample, cancel_at):
     source = _snapshot(sample["prep"])
     recorder = Recorder(cancel_at)
 
-    with pytest.raises(SegmentationCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run(sample, control=recorder.control())
 
     assert recorder.received[-1] == float(cancel_at)
@@ -793,8 +793,8 @@ def test_real_annulation_a_99_supprime_le_temporaire(sample):
             seen.extend(sorted(p.name for p in run.iterdir()))
         recorder.progress(value)
 
-    control = SegmentationControl(on_progress=progress, is_cancelled=lambda: recorder.cancelled)
-    with pytest.raises(SegmentationCancelledError):
+    control = LandcoverControl(on_progress=progress, is_cancelled=lambda: recorder.cancelled)
+    with pytest.raises(LandcoverCancelledError):
         _run(sample, control=control)
 
     assert seen == ["segmentation.tmp", "segments.tif"]
@@ -810,8 +810,8 @@ def test_real_callback_en_erreur_apres_creation(sample, fail_at):
             raise RuntimeError(f"callback en échec à {value}")
 
     with pytest.raises(RuntimeError, match=f"callback en échec à {float(fail_at)}") as caught:
-        _run(sample, control=SegmentationControl(on_progress=progress))
-    assert not isinstance(caught.value, SegmentationCancelledError)
+        _run(sample, control=LandcoverControl(on_progress=progress))
+    assert not isinstance(caught.value, LandcoverCancelledError)
     assert list(sample["out"].iterdir()) == [keep]
 
 
@@ -830,7 +830,7 @@ def test_double_nettoyage_impossible_apres_annulation(sample, monkeypatch):
 
         residual = [p for p in sample["out"].iterdir() if p.is_dir()]
         assert len(residual) == 1 and str(residual[0]) in str(caught.value)
-        assert isinstance(caught.value.__cause__, SegmentationCancelledError)
+        assert isinstance(caught.value.__cause__, LandcoverCancelledError)
         assert not (residual[0] / "segmentation.json").exists()
         assert keep.read_text(encoding="utf-8") == "conserver"
     finally:
@@ -854,7 +854,7 @@ def test_double_slic_demande_l_annulation(sample, monkeypatch):
 
     monkeypatch.setattr(skimage.segmentation, "slic", cancelling_slic)
     monkeypatch.setattr(persist, "_write_segments", forbidden_write)
-    with pytest.raises(SegmentationCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run(sample, control=recorder.control())
 
     assert recorder.received == [0.0, 10.0, 20.0, 25.0]  # arrêt au checkpoint 70
@@ -871,7 +871,7 @@ def test_double_slic_annule_puis_echoue(sample, monkeypatch):
     monkeypatch.setattr(skimage.segmentation, "slic", failing_slic)
     with pytest.raises(RuntimeError, match="panne SLIC simulée") as caught:
         _run(sample, control=recorder.control())
-    assert not isinstance(caught.value, SegmentationCancelledError)
+    assert not isinstance(caught.value, LandcoverCancelledError)
     assert list(sample["out"].iterdir()) == []
 
 

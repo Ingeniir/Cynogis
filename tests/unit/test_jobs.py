@@ -24,8 +24,7 @@ from cynogis.core.jobs import (
 )
 from cynogis.core.landcover import PreparationConfig
 from cynogis.core.landcover_execution import (
-    PreparationCancelledError,
-    SegmentationCancelledError,
+    LandcoverCancelledError,
 )
 from cynogis.core.policy import PermissionPolicy
 from cynogis.core.registry import Level, ToolRegistry, tool
@@ -518,7 +517,7 @@ def test_obia_cancel_waits_for_worker(tmp_path):
     blocked_read_job = dispatcher.dispatch(_req("telechargement"))
     assert blocked_read_job.error["code"] == "BUSY"
 
-    executor.finish(error=PreparationCancelledError("Arrêt confirmé."))
+    executor.finish(error=LandcoverCancelledError("Arrêt confirmé."))
 
     final = dispatcher.dispatch(_req("get_job_status", job_id=job_id))
     assert final.error["code"] == "CANCELLED"
@@ -539,7 +538,7 @@ def test_obia_repeated_cancel_is_idempotent(tmp_path):
     assert executor.cancelled == [1]
     assert dispatcher.jobs.running is not None
 
-    executor.finish(error=PreparationCancelledError("Arrêt confirmé."))
+    executor.finish(error=LandcoverCancelledError("Arrêt confirmé."))
     assert dispatcher.jobs.running is None
 
 
@@ -550,7 +549,7 @@ def test_obia_cleanup_failure_remains_failure(tmp_path):
     dispatcher.dispatch(_req("cancel_job", job_id=job_id))
 
     error = RuntimeError("Nettoyage incomplet : test-output")
-    error.__cause__ = PreparationCancelledError("Annulé.")
+    error.__cause__ = LandcoverCancelledError("Annulé.")
     executor.finish(error=error)
 
     final = dispatcher.dispatch(_req("get_job_status", job_id=job_id))
@@ -610,7 +609,7 @@ def test_obia_cancellation_without_output_audits_no_output(tmp_path):
     dispatcher, executor, audit, _ = make_obia(tmp_path)
     job_id = dispatcher.dispatch(_req("obia_prepare_test")).job_id
     dispatcher.dispatch(_req("cancel_job", job_id=job_id))
-    executor.finish(error=PreparationCancelledError("Arrêt confirmé."))
+    executor.finish(error=LandcoverCancelledError("Arrêt confirmé."))
 
     final = dispatcher.dispatch(_req("get_job_status", job_id=job_id))
     assert final.error["code"] == "CANCELLED"
@@ -662,7 +661,7 @@ def test_obia_qgis_cancel_without_cancel_job(tmp_path):
     job_id = dispatcher.dispatch(_req("obia_prepare_test")).job_id
 
     executor.finish(
-        error=PreparationCancelledError("Annulation depuis QGIS.")
+        error=LandcoverCancelledError("Annulation depuis QGIS.")
     )
 
     final = dispatcher.dispatch(_req("get_job_status", job_id=job_id))
@@ -882,7 +881,7 @@ def test_annulation_obia_detachee_attend_le_callback_reel(tmp_path):
     assert job.response is None
     assert dispatcher.jobs.running is job
 
-    executor.finish(error=PreparationCancelledError("Arrêt confirmé."))
+    executor.finish(error=LandcoverCancelledError("Arrêt confirmé."))
 
     assert job.status == "cancelled"
     assert job.response.error_code == "CANCELLED"
@@ -899,13 +898,13 @@ def test_erreur_technique_detachee_reste_un_echec(tmp_path):
     dispatcher.jobs.detach_finishers()
     dispatcher.jobs.cancel_all("Déchargement du plugin.")
     error = RuntimeError("Préparation échouée ; nettoyage incomplet de residu : bloqué")
-    error.__cause__ = PreparationCancelledError("Annulé.")
+    error.__cause__ = LandcoverCancelledError("Annulé.")
     executor.finish(error=error)
 
     assert job.status == "failed"
     assert job.response.error_type == "RuntimeError"
     assert job.response.error_code is None
-    assert job.response.cause_type == "PreparationCancelledError"
+    assert job.response.cause_type == "LandcoverCancelledError"
     # Le chemin n'existe que dans le texte du message : aucun répertoire déduit.
     assert job.response.residual_directory is None
     assert job.response.retained_output_directory is None
@@ -1001,7 +1000,7 @@ def test_outcome_repli_sur_le_resultat():
 
 def test_outcome_n_extrait_jamais_un_chemin_du_message():
     error = RuntimeError("nettoyage incomplet de C:/residu : bloqué")
-    error.__cause__ = PreparationCancelledError("Annulé.")
+    error.__cause__ = LandcoverCancelledError("Annulé.")
     outcome = _finish_detached_job({"output_directory": 1}, error)
     assert outcome.residual_directory is None
     assert outcome.retained_output_directory is None
@@ -1275,7 +1274,7 @@ def test_segment_annulation_attend_le_callback_et_reste_idempotente(tmp_path):
     assert job.status == "running" and finished == []      # pas de clôture prématurée
     assert executor.cancelled == [1]                        # une seule demande transmise
 
-    executor.finish(error=SegmentationCancelledError("Segmentation OBIA annulée."))
+    executor.finish(error=LandcoverCancelledError("Segmentation OBIA annulée."))
     assert job.status == "cancelled" and published == []
     (_, error), = finished
     assert error.code == ErrorCode.CANCELLED and "Annulation demandée" in str(error)
@@ -1283,7 +1282,7 @@ def test_segment_annulation_attend_le_callback_et_reste_idempotente(tmp_path):
 
 def test_segment_annulation_depuis_qgis_sans_demande(tmp_path):
     _, executor, job, published, finished = _segmentation_manager(tmp_path)
-    executor.finish(error=SegmentationCancelledError("annulée dans QGIS"))
+    executor.finish(error=LandcoverCancelledError("annulée dans QGIS"))
     assert job.status == "cancelled" and published == []
     assert finished[0][1].code == ErrorCode.CANCELLED
 
@@ -1294,7 +1293,7 @@ def test_segment_erreur_technique_reste_un_echec(tmp_path, requested):
     if requested:
         manager.cancel(job, "Annulation demandée.")
     error = RuntimeError("nettoyage incomplet")
-    error.__cause__ = SegmentationCancelledError("annulée")  # cause ignorée : échec
+    error.__cause__ = LandcoverCancelledError("annulée")  # cause ignorée : échec
     executor.finish(error=error)
 
     assert job.status == "failed" and published == []

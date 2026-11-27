@@ -25,7 +25,7 @@ from ..core.landcover import (
     validate_nir_band,
     validate_rgb_bands,
 )
-from ..core.landcover_execution import PreparationControl
+from ..core.landcover_execution import LandcoverControl, landcover_control
 
 
 def _check(code, operation: str) -> None:
@@ -349,7 +349,7 @@ def prepare_native_inputs(
     rgb_bands: list[int],
     output_parent: Path,
     config: PreparationConfig,
-    control: PreparationControl | None = None,
+    control: LandcoverControl | None = None,
     nir_band: int | None = None,
 ) -> dict:
     """Prépare un petit extrait sans modifier ses valeurs ni sa grille.
@@ -361,7 +361,7 @@ def prepare_native_inputs(
     détecter une annulation entre les phases. Les callbacks s'exécutent
     dans le thread appelant ; ils ne doivent pas manipuler l'interface.
 
-    Une annulation détectée lève PreparationCancelledError. Si un dossier
+    Une annulation détectée lève LandcoverCancelledError. Si un dossier
     d'exécution a été créé, son nettoyage est tenté avant propagation.
     Un échec du nettoyage lève RuntimeError, avec l'exception initiale
     conservée comme cause.
@@ -380,12 +380,7 @@ def prepare_native_inputs(
     image_nir.tif, même grille ; son masque source entre dans validity_mask.
     """
 
-    if control is None:
-        control = PreparationControl()
-    elif type(control) is not PreparationControl:
-        # Type exact : un SegmentationControl lèverait une annulation que les
-        # jobs ne reconnaissent pas comme une annulation de préparation.
-        raise ValueError("control doit être une PreparationControl.")
+    control = landcover_control(control, "Préparation OBIA")
 
     control.checkpoint(0)
 

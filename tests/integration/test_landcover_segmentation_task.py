@@ -62,7 +62,7 @@ from cynogis.core.dispatcher import Dispatcher, ToolResult  # noqa: E402
 from cynogis.core.errors import ErrorCode, ToolError  # noqa: E402
 from cynogis.core.jobs import JobManager, PrepareLandcover, SegmentLandcover  # noqa: E402
 from cynogis.core.landcover import PreparationConfig  # noqa: E402
-from cynogis.core.landcover_execution import SegmentationCancelledError  # noqa: E402
+from cynogis.core.landcover_execution import LandcoverCancelledError  # noqa: E402
 from cynogis.core.registry import Level, ToolRegistry, tool  # noqa: E402
 from cynogis.landcover_processing import persist  # noqa: E402
 from cynogis.landcover_processing import prepare as preparation  # noqa: E402
@@ -244,7 +244,7 @@ def controlled_until_cancelled(entered):
         entered.set()
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not STOP.is_set():
-            control.check_cancelled()  # lève SegmentationCancelledError
+            control.check_cancelled()  # lève LandcoverCancelledError
             time.sleep(0.01)
         raise RuntimeError("annulation jamais reçue (test)")
     return controlled
@@ -339,7 +339,7 @@ def test_task_cancel_while_queued():
 
         assert job.status == "cancelled" and published == []
         assert len(deliveries) == 1 and len(finished) == 1
-        assert isinstance(deliveries[0], SegmentationCancelledError)
+        assert isinstance(deliveries[0], LandcoverCancelledError)
     finally:
         blocker_release.set()
         spin(lambda: blocker.status() in (QgsTask.TaskStatus.Complete,
