@@ -1,4 +1,4 @@
-"""Jobs détachés avec une vraie LandcoverPreparationTask dans QgsTaskManager.
+"""Jobs détachés avec une vraie LandcoverStepTask dans QgsTaskManager.
 
 Nécessite PyQGIS, GDAL et NumPy. Sous pytest sans QGIS, le module est ignoré. Le Python de
 QGIS n'embarquant pas pytest, le fichier s'exécute aussi directement :
@@ -63,7 +63,7 @@ from cynogis.core.landcover import PreparationConfig  # noqa: E402
 from cynogis.core.registry import Level, ToolRegistry, tool  # noqa: E402
 from cynogis.landcover_processing import prepare as preparation  # noqa: E402
 from cynogis.tools.landcover_guard import _PROPERTY_NAME as GUARD  # noqa: E402
-from cynogis.tools.landcover_tasks import LandcoverPreparationTask  # noqa: E402
+from cynogis.tools.landcover_step_tasks import LandcoverStepTask  # noqa: E402
 from cynogis.tools.tasks import ProcessingExecutor  # noqa: E402
 
 GRID = (341000.0, 0.5, 0.0, 7642400.0, 0.0, -0.5)
@@ -95,7 +95,7 @@ def guard_free() -> bool:
 
 def stop_tasks(executor, timeout=30.0) -> bool:
     for task in list(executor._active):
-        if isinstance(task, LandcoverPreparationTask):
+        if isinstance(task, LandcoverStepTask):
             task.cancel()
     return spin(lambda: not executor._active, timeout)
 
@@ -157,7 +157,7 @@ def start_job(sample: dict):
     gen = tool()
     job = manager.start("obia_test", gen, next(gen),
                         lambda r, e: finisher_calls.append((r, e)))
-    assert isinstance(job.handle, LandcoverPreparationTask)
+    assert isinstance(job.handle, LandcoverStepTask)
     return executor, manager, job, published, finisher_calls
 
 

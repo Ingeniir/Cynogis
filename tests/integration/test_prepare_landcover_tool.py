@@ -15,7 +15,7 @@ réelle ne sont utilisées.
 
 - test_registry_* : registre construit comme le plugin (TOOL_MODULES) ;
 - test_policy_*, test_invalid_* : vrai Dispatcher, rejet avant toute tâche ;
-- test_real_task_* : vrai ProcessingExecutor et vraie LandcoverPreparationTask ;
+- test_real_task_* : vrai ProcessingExecutor et vraie LandcoverStepTask ;
   test_real_task_cancel_* remplace prepare_native_inputs par un traitement contrôlé.
 
 CYNOGIS_CATALOG_DUMP=<fichier> : écrit l'entrée list_tools de l'outil (contrôle de

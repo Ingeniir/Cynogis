@@ -14,7 +14,7 @@ Ni la session QGIS de travail ni l'orthophoto réelle ne sont utilisées.
 
 - test_registry_*, test_policy_*, test_invalid_*, test_params_* : vrai registre et vrai
   Dispatcher, refus avant toute tâche ;
-- test_real_* : vraie LandcoverSegmentationTask, vraie persistance (vrai GDAL, vrai SLIC) ;
+- test_real_* : vraie LandcoverStepTask, vraie persistance (vrai GDAL, vrai SLIC) ;
 - test_task_* : vraie tâche, persist_segmentation remplacé par un traitement contrôlé ;
 - test_process_* : processus séparés (import du plugin, découverte côté serveur MCP avec
   un client de pont double : ce n'est PAS un parcours MCP stdio/TCP réel).
