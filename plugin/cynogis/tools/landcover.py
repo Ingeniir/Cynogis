@@ -100,32 +100,15 @@ def _read_aoi_geometry(layer, feature_id: int) -> QgsGeometry:
 
     return geometry
 
-@tool(level=Level.READ, params={
-    "raster_layer_id": Param(
-        "string",
-        "Identifiant de l'orthophoto GeoTIFF locale chargée dans QGIS.",
-    ),
-    "aoi_layer_id": Param(
-        "string",
-        "Identifiant de la couche polygonale du périmètre.",
-    ),
-    "aoi_feature_id": Param(
-        "integer",
-        "Identifiant QGIS de l'entité à analyser, pas un attribut métier.",
-    ),
-    "rgb_bands": Param(
-        "array",
-        "Trois indices de bandes dans l'ordre rouge, vert, bleu, à partir de 1.",
-        items="integer",
-    ),
-})
-def inspect_landcover_inputs(
+def _inspect_landcover_inputs(
     raster_layer_id: str,
     aoi_layer_id: str,
     aoi_feature_id: int,
     rgb_bands: list[int],
 ) -> ToolResult:
-    """Inspecte les entrées OBIA sans modifier le projet ni créer de fichiers.
+    """Contrôles préalables de prepare_landcover_inputs, sans lire les pixels.
+
+    Fonction interne (plus un outil MCP) : get_raster_info couvre les métadonnées.
 
     Version initiale : GeoTIFF local et une entité polygonale.
     Vérifie les métadonnées, les bandes, le périmètre et son intersection
@@ -303,7 +286,7 @@ def _build_preparation_step(
     except ValueError as exc:
         raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
 
-    inspection = inspect_landcover_inputs(
+    inspection = _inspect_landcover_inputs(
         raster_layer_id=raster_layer_id,
         aoi_layer_id=aoi_layer_id,
         aoi_feature_id=aoi_feature_id,
