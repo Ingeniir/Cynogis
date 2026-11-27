@@ -19,7 +19,12 @@ from pathlib import Path
 import numpy as np
 from osgeo import gdal, ogr, osr
 
-from ..core.landcover import PreparationConfig, aoi_window, validate_rgb_bands
+from ..core.landcover import (
+    PreparationConfig,
+    aoi_window,
+    validate_nir_band,
+    validate_rgb_bands,
+)
 from ..core.landcover_execution import PreparationControl
 
 
@@ -71,11 +76,14 @@ def _aoi_geometry(wkb: bytes):
 
 
 def _read_source(
-    path: Path, bands: list[int], config: PreparationConfig, aoi, aoi_crs_wkt: str
+    path: Path, bands: list[int], config: PreparationConfig, aoi, aoi_crs_wkt: str,
+    nir_band: int | None = None,
 ):
     """Lit seulement la fenêtre du raster qui couvre l'emprise du périmètre.
 
     max_pixels porte sur cette fenêtre, pas sur le raster entier.
+    Avec nir_band, la bande PIR est lue aussi et son masque entre dans validity.
+    Retour : (rgb, nir ou None, validity, grid, metadata, window).
     """
     if not path.is_file():
         raise ValueError("Le fichier raster local est introuvable.")
@@ -94,6 +102,7 @@ def _read_source(
             raise ValueError("Cette version exige au moins trois bandes.")
 
         selected = validate_rgb_bands(bands, source.RasterCount)
+        nir = validate_nir_band(nir_band, selected, source.RasterCount)
         width, height = source.RasterXSize, source.RasterYSize
 
         if width <= 0 or height <= 0:
@@ -141,7 +150,7 @@ def _read_source(
         validity = np.ones((win_height, win_width), dtype=bool)
         metadata = []
 
-        for index in selected:
+        for index in (*selected, nir) if nir else selected:
             band = source.GetRasterBand(index)
             if band.DataType != gdal.GDT_Byte:
                 raise ValueError("Toutes les bandes sélectionnées doivent être Byte.")
@@ -182,7 +191,8 @@ def _read_source(
             "xoff": xoff, "yoff": yoff, "width": win_width, "height": win_height,
             "source_width": width, "source_height": height,
         }
-        return np.stack(arrays), validity, grid, metadata, window
+        nir_values = arrays.pop() if nir else None
+        return np.stack(arrays), nir_values, validity, grid, metadata, window
 
 
 def _aoi_mask(geometry, grid: dict):
@@ -327,7 +337,7 @@ def _verify_raster(path: Path, expected, grid: dict, *, validity=None) -> None:
                     raise RuntimeError("Le masque RGB doit être commun aux bandes.")
                 if not np.array_equal(mask != 0, validity):
                     raise RuntimeError("Masque RGB différent de validity_mask.")
-                if band.GetColorInterpretation() != colors[index - 1]:
+                if len(arrays) == 3 and band.GetColorInterpretation() != colors[index - 1]:
                     raise RuntimeError("Interprétation RGB incorrecte.")
 
 
@@ -340,6 +350,7 @@ def prepare_native_inputs(
     output_parent: Path,
     config: PreparationConfig,
     control: PreparationControl | None = None,
+    nir_band: int | None = None,
 ) -> dict:
     """Prépare un petit extrait sans modifier ses valeurs ni sa grille.
 
@@ -364,6 +375,9 @@ def prepare_native_inputs(
     gérer cette annulation tardive avant de publier le résultat à l'utilisateur.
 
     Aucun callback n'est appelé après publication du manifeste.
+
+    nir_band (facultatif) : bande proche infrarouge exportée telle quelle dans
+    image_nir.tif, même grille ; son masque source entre dans validity_mask.
     """
 
     if control is None:
@@ -385,8 +399,8 @@ def prepare_native_inputs(
         raise ValueError("Le dossier parent de sortie doit déjà exister.")
 
     geometry = _aoi_geometry(aoi_wkb)
-    rgb, validity, grid, band_metadata, window = _read_source(
-        raster_path, rgb_bands, config, geometry, aoi_crs_wkt
+    rgb, nir, validity, grid, band_metadata, window = _read_source(
+        raster_path, rgb_bands, config, geometry, aoi_crs_wkt, nir_band
     )
     control.checkpoint(20)
     aoi = _aoi_mask(geometry, grid)
@@ -428,24 +442,27 @@ def prepare_native_inputs(
             "validity_mask.tif": validity.astype(np.uint8),
             "analysis_mask.tif": analysis.astype(np.uint8),
         }
+        if nir is not None:
+            products["image_nir.tif"] = nir
+        masked = {"image_rgb.tif", "image_nir.tif"}
 
         for index, (name, values) in enumerate(products.items()):
-            control.checkpoint(40 + 10 * index)
+            control.checkpoint(40 + 40 * index // len(products))
             _write_raster(
                 run / name,
                 values,
                 grid,
-                validity=validity if name == "image_rgb.tif" else None,
+                validity=validity if name in masked else None,
             )
 
 
         for index, (name, values) in enumerate(products.items()):
-            control.checkpoint(80 + 4 * index)
+            control.checkpoint(80 + 16 * index // len(products))
             _verify_raster(
                 run / name,
                 values,
                 grid,
-                validity=validity if name == "image_rgb.tif" else None,
+                validity=validity if name in masked else None,
             )
 
         control.checkpoint(97)
@@ -464,6 +481,7 @@ def prepare_native_inputs(
             "source": {
                 "path": str(raster_path),
                 "rgb_bands": list(rgb_bands),
+                "nir_band": nir_band,
                 "bands": band_metadata,
                 "georeferencing": "internal_geotiff",
             },
@@ -485,6 +503,7 @@ def prepare_native_inputs(
             "mask_semantics": {
                 "binary_masks": "0=false, 1=true; no numeric NoData",
                 "image_rgb_mask": "validity_mask",
+                "image_nir_mask": "validity_mask" if nir is not None else None,
                 "processing_mask": "analysis_mask = aoi_mask AND validity_mask",
             },
             "files": sorted([*files, "preparation.json"]),

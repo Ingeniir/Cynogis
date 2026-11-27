@@ -29,6 +29,7 @@ from ..core.landcover import (
     PreparationConfig,
     aoi_window,
     resolve_output_parent,
+    validate_nir_band,
     validate_rgb_bands,
 )
 from ..core.registry import Level, tool
@@ -291,6 +292,7 @@ def _build_preparation_step(
         rgb_bands: list[int],
         output_parent: str | None,
         validity_policy: str,
+        nir_band: int | None = None,
 ) -> tuple[PrepareLandcover, list[str]]:
     """Capture les entrées sans transmettre d'objet QGIS à la tâche."""
     try:
@@ -343,6 +345,10 @@ def _build_preparation_step(
             "périmètre (le raster entier peut être plus grand)."
         )
     bands = validate_rgb_bands(rgb_bands, raster.bandCount())
+    try:
+        nir = validate_nir_band(nir_band, bands, raster.bandCount())
+    except ValueError as exc:
+        _reject(str(exc))
     path_text = source_path(raster)
     if not path_text:
         _reject("Impossible de retrouver le fichier source du raster.")
@@ -356,11 +362,16 @@ def _build_preparation_step(
         "Préparation uniquement : aucune segmentation ni classification.",
     ]
 
-    ignored = sorted(set(range(1, raster.bandCount() + 1)) - set(bands))
+    ignored = sorted(set(range(1, raster.bandCount() + 1)) - {*bands, nir})
     if ignored:
         warnings.append(
-            f"Bandes {ignored} non utilisées (ex. proche infrarouge) : "
-            "seules les bandes RGB déclarées sont préparées."
+            f"Bandes {ignored} non utilisées : seules les bandes RGB "
+            "(et nir_band si fourni) déclarées sont préparées."
+        )
+    if nir:
+        warnings.append(
+            f"La bande {nir} est déclarée proche infrarouge par l'utilisateur, "
+            "pas reconnue ; son masque NoData restreint aussi validity_mask."
         )
 
     if inspection.data["aoi"]["extends_outside_raster_extent"]:
@@ -385,6 +396,7 @@ def _build_preparation_step(
         rgb_bands=bands,
         output_parent=parent,
         config=config,
+        nir_band=nir,
     )
     return step, warnings
 
@@ -412,6 +424,12 @@ def _build_preparation_step(
         "Politique explicite de validité des pixels.",
         enum=("respect_source_masks",),
     ),
+    "nir_band": Param(
+        "integer",
+        "Indice facultatif de la bande proche infrarouge (ex. 4 pour une "
+        "orthophoto IRC RGB + PIR), exportée dans image_nir.tif.",
+        required=False, minimum=1,
+    ),
     "output_parent": Param("string", _OUTPUT_PARENT_HELP, required=False),
 })
 def prepare_landcover_inputs(
@@ -420,12 +438,14 @@ def prepare_landcover_inputs(
     aoi_feature_id: int,
     rgb_bands: list[int],
     validity_policy: str,
+    nir_band: int | None = None,
     output_parent: str | None = None,
 ) -> Steps:
     """Prépare les entrées OBIA dans un nouveau dossier, sans segmentation.
 
     GeoTIFF local d'au moins trois bandes (une orthophoto 4 bandes RGB + PIR
-    est acceptée, seules les bandes rgb_bands sont préparées), de taille
+    est acceptée ; rgb_bands est préparée dans image_rgb.tif, nir_band si
+    fourni dans image_nir.tif, les autres bandes sont ignorées), de taille
     quelconque : seule la fenêtre
     couvrant l'emprise du périmètre est lue, limitée à un million de pixels
     (≈ 25 ha à 0,5 m). Les sorties sont sur la grille de cette fenêtre.
@@ -442,6 +462,7 @@ def prepare_landcover_inputs(
         rgb_bands=rgb_bands,
         output_parent=output_parent,
         validity_policy=validity_policy,
+        nir_band=nir_band,
     )
 
     report = yield step

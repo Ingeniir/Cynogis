@@ -70,6 +70,7 @@ class PrepareLandcover:
     output_parent: Path
     config: PreparationConfig
     label: str = "Préparation des entrées OBIA"
+    nir_band: int | None = None
 
 
 @dataclass(frozen=True)

@@ -130,6 +130,22 @@ def validate_rgb_bands(
 
     return rgb_bands[0], rgb_bands[1], rgb_bands[2]
 
+def validate_nir_band(nir_band: object, rgb_bands, band_count: int) -> int | None:
+    """Indice facultatif de la bande proche infrarouge, distinct des bandes RGB.
+
+    None : pas de bande PIR. Ne prouve pas que la bande est réellement du PIR.
+    """
+    if nir_band is None:
+        return None
+    if isinstance(nir_band, bool) or not isinstance(nir_band, int):
+        raise ValueError("nir_band doit être un entier ou omis.")
+    if not 1 <= nir_band <= band_count:
+        raise ValueError(f"nir_band doit être compris entre 1 et {band_count}.")
+    if nir_band in rgb_bands:
+        raise ValueError("nir_band doit être distinct des bandes RGB.")
+    return nir_band
+
+
 def aoi_window(envelope, geotransform, width: int, height: int) -> tuple[int, int, int, int]:
     """Fenêtre pixel (xoff, yoff, largeur, hauteur) couvrant l'emprise du périmètre.
 
