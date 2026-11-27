@@ -282,7 +282,7 @@ def test_registry_discovers_tool_through_existing_module():
         entry = next(e for e in catalog if e["name"] == TOOL)
         schema = entry["input_schema"]
         # output_parent : facultatif (racine imposée par Cynogis si omis) ; nir_band aussi.
-        optional = {"output_parent", "nir_band"}
+        optional = {"output_parent", "nir_band", "working_resolution_m"}
         assert sorted(schema["required"]) == sorted(set(signature) - optional)
         for name in optional:
             assert inspect.signature(spec.handler).parameters[name].default is None
@@ -551,6 +551,30 @@ def test_invalid_nir_band_among_rgb():
         assert env.outputs() == []
 
 
+def test_real_task_working_resolution_covers_large_aoi():
+    with environment() as env:
+        raster, _ = env.raster(name="grand", width=1001, height=1000)
+        whole = ("POLYGON ((341000 7641900, 341500.5 7641900, 341500.5 7642400, "
+                 "341000 7642400, 341000 7641900))")          # 1 001 000 pixels natifs
+        aoi, fid = env.aoi(wkt=whole)
+        dispatcher, _ = env.dispatcher()
+        refused = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert "working_resolution_m" in refused.error["message"], refused.error
+        started = dispatcher.dispatch(request(
+            TOOL, **params(raster, aoi, fid, env.output, working_resolution_m=1.0)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        grid = final.data["grid"]
+        assert (grid["width"], grid["height"]) == (501, 500)      # dernier bloc partiel
+        assert grid["geotransform"][1] == 1.0
+        assert any("Résolution de travail 1 m" in w for w in final.warnings)
+        invalid = dispatcher.dispatch(request(
+            TOOL, **params(raster, aoi, fid, env.output, working_resolution_m=0.8)))
+        assert invalid.error["code"] == "INVALID_PARAMS"
+        assert "multiple entier" in invalid.error["message"]
+
+
 def test_invalid_two_band_raster():
     with environment() as env:
         raster, _ = env.raster(name="deux", bands=2)
@@ -576,6 +600,7 @@ def test_real_task_large_raster_small_aoi_reads_window_only():
         assert report["source_window"] == {
             "xoff": 0, "yoff": 0, "width": 4, "height": 4,
             "source_width": 1001, "source_height": 1000,
+            "resampling_factor": 1, "resampling": None,
         }
         assert report["counts"]["total_pixels"] == 16
 

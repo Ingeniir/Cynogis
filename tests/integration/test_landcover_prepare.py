@@ -320,6 +320,50 @@ def test_nir_band_among_rgb_is_rejected(tmp_path):
     assert list(sample["output"].iterdir()) == []
 
 
+def test_working_resolution_block_mean(sample):
+    # 4x4 à 0,5 m → 2x2 à 1 m. NoData 255 : (0,0) bande 1 ; (1,1) toutes bandes.
+    config = PreparationConfig(validity_policy="respect_source_masks",
+                               working_resolution_m=1.0)
+    report = _run(sample, config=config)
+    run = Path(report["output_directory"])
+
+    assert report["grid"]["width"] == report["grid"]["height"] == 2
+    assert report["grid"]["geotransform"] == [341000.0, 1.0, 0.0, 7642400.0, 0.0, -1.0]
+    assert report["source_window"]["resampling_factor"] == 2
+    assert report["configuration"]["working_resolution_m"] == 1.0
+    image = _read(run / "image_rgb.tif")
+    # Bloc haut-gauche : pixels (0,0) et (1,1) invalides, 2 valides sur 4 → valide ;
+    # moyenne des seuls valides : bandes 10/20/30 constantes.
+    np.testing.assert_array_equal(image[:, 0, 0], [10, 20, 30])
+    # Bloc bas-droite : bande 3 vaut 0 en (2,2) → moyenne (0+30+30+30)/4 = 22,5 → 22.
+    np.testing.assert_array_equal(image[:, 1, 1], [10, 20, 22])
+    np.testing.assert_array_equal(_read(run / "validity_mask.tif"), np.ones((2, 2)))
+    assert report["counts"]["total_pixels"] == 4
+
+
+def test_working_resolution_not_multiple_is_rejected(sample):
+    config = PreparationConfig(validity_policy="respect_source_masks",
+                               working_resolution_m=0.7)
+    with pytest.raises(ValueError, match="multiple entier"):
+        _run(sample, config=config)
+    assert list(sample["output"].iterdir()) == []
+
+
+def test_working_resolution_limit_and_partial_block(sample):
+    # Facteur 3 sur 4x4 : blocs [0,3) et [3,6) ; le second déborde (1 colonne native).
+    config = PreparationConfig(validity_policy="respect_source_masks",
+                               working_resolution_m=1.5, max_pixels=4)
+    report = _run(sample, config=config)
+    assert (report["grid"]["width"], report["grid"]["height"]) == (2, 2)
+    validity = _read(Path(report["output_directory"]) / "validity_mask.tif")
+    # Blocs de bord : 3 ou 1 pixels natifs réels sur 9 → moins de 50 % → invalides.
+    assert validity.tolist() == [[1, 0], [0, 0]]
+    too_small = PreparationConfig(validity_policy="respect_source_masks",
+                                  working_resolution_m=1.5, max_pixels=3)
+    with pytest.raises(ValueError, match="max_pixels"):
+        _run(sample, config=too_small)
+
+
 def test_two_band_raster_is_rejected(tmp_path):
     source = tmp_path / "two.tif"
     output = tmp_path / "outputs"
@@ -349,6 +393,7 @@ def test_only_aoi_window_is_read_and_limited(sample):
     assert report["source_window"] == {
         "xoff": 1, "yoff": 2, "width": 2, "height": 2,
         "source_width": 4, "source_height": 4,
+        "resampling_factor": 1, "resampling": None,
     }
     assert report["grid"]["geotransform"] == [341000.5, 0.5, 0.0, 7642399.0, 0.0, -0.5]
     np.testing.assert_array_equal(
