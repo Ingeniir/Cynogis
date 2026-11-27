@@ -454,7 +454,7 @@ def test_root_creation_failure_is_refused():
 def test_layer_id_and_feature_id_are_not_confused():
     # Régression : la couche du périmètre doit être cherchée par aoi_layer_id, jamais
     # par aoi_feature_id (sinon TypeError -> INTERNAL_ERROR pour tout appel valide).
-    # Les identifiants invalides sont refusés plus tôt par inspect_landcover_inputs :
+    # Les identifiants invalides sont refusés plus tôt par _inspect_landcover_inputs :
     # seul un appel valide atteint la recherche de couche du helper.
     with environment() as env:
         raster, _ = env.raster()
