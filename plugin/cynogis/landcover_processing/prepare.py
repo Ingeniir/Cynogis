@@ -2,8 +2,9 @@
 
 Dépendances : NumPy et osgeo.
 Aucun import QGIS ou Qt.
-Seule la fenêtre couvrant le périmètre est lue (limite max_pixels sur cette
-fenêtre), sans rééchantillonnage.
+Seule la fenêtre couvrant le périmètre est lue (limite max_pixels sur la grille de
+travail). Résolution native, ou résolution de travail facultative multiple entier de
+la native (moyenne par blocs des pixels valides, voir resample.py).
 """
 
 from __future__ import annotations
@@ -22,10 +23,13 @@ from osgeo import gdal, ogr, osr
 from ..core.landcover import (
     PreparationConfig,
     aoi_window,
+    coarse_window,
+    resampling_factor,
     validate_nir_band,
     validate_rgb_bands,
 )
 from ..core.landcover_execution import LandcoverControl, landcover_control
+from .resample import block_mean
 
 
 def _check(code, operation: str) -> None:
@@ -137,17 +141,30 @@ def _read_source(
         if not reference.IsSame(_srs(aoi_crs_wkt)):
             raise ValueError("Le périmètre et le raster doivent avoir le même SCR.")
 
+        factor = resampling_factor(config.working_resolution_m, transform[1])
         xoff, yoff, win_width, win_height = aoi_window(
             aoi.GetEnvelope(), transform, width, height
         )
-        if win_width * win_height > config.max_pixels:
+        # Fenêtre de travail alignée sur des blocs de factor x factor pixels natifs.
+        col0, row0, work_width, work_height = coarse_window(
+            xoff, yoff, win_width, win_height, factor
+        )
+        if work_width * work_height > config.max_pixels:
             raise ValueError(
-                f"Fenêtre du périmètre de {win_width} x {win_height} pixels : "
+                f"Fenêtre du périmètre de {work_width} x {work_height} pixels de travail : "
                 f"limite max_pixels ({config.max_pixels}) dépassée."
             )
+        # Pixels natifs lus : blocs entiers, rognés au raster (le reste est complété
+        # comme invalide). ponytail: lecture native en une fois, ≤ k² x max_pixels
+        # pixels ; lecture par bandes de lignes si la mémoire devient limitante.
+        read_x, read_y = col0 * factor, row0 * factor
+        read_width = min((col0 + work_width) * factor, width) - read_x
+        read_height = min((row0 + work_height) * factor, height) - read_y
+        padded = (work_height * factor, work_width * factor)
 
         arrays = []
-        validity = np.ones((win_height, win_width), dtype=bool)
+        validity = np.zeros(padded, dtype=bool)
+        validity[:read_height, :read_width] = True
         metadata = []
 
         for index in (*selected, nir) if nir else selected:
@@ -155,19 +172,21 @@ def _read_source(
             if band.DataType != gdal.GDT_Byte:
                 raise ValueError("Toutes les bandes sélectionnées doivent être Byte.")
 
-            values = band.ReadAsArray(xoff, yoff, win_width, win_height)
-            mask = band.GetMaskBand().ReadAsArray(xoff, yoff, win_width, win_height)
+            values = band.ReadAsArray(read_x, read_y, read_width, read_height)
+            mask = band.GetMaskBand().ReadAsArray(read_x, read_y, read_width, read_height)
 
             if (
                 values is None
                 or mask is None
-                or values.shape != (win_height, win_width)
-                or mask.shape != (win_height, win_width)
+                or values.shape != (read_height, read_width)
+                or mask.shape != (read_height, read_width)
             ):
                 raise RuntimeError("Lecture incomplète d'une bande ou de son masque.")
 
-            arrays.append(values)
-            validity &= mask != 0
+            full = np.zeros(padded, dtype=np.uint8)
+            full[:read_height, :read_width] = values
+            arrays.append(full)
+            validity[:read_height, :read_width] &= mask != 0
             metadata.append({
                 "band": index,
                 "color_interpretation": gdal.GetColorInterpretationName(
@@ -177,22 +196,33 @@ def _read_source(
                 "mask_flags": band.GetMaskFlags(),
             })
 
-        # Grille de la fenêtre : origine décalée, résolution inchangée.
+        stacked = np.stack(arrays)
+        if factor > 1:
+            stacked, validity = block_mean(stacked, validity, factor)
+
+        # Grille de travail : origine du premier bloc, pixel de factor x la taille native.
         grid = {
-            "width": win_width,
-            "height": win_height,
+            "width": work_width,
+            "height": work_height,
             "geotransform": [
-                transform[0] + xoff * transform[1], transform[1], 0.0,
-                transform[3] + yoff * transform[5], 0.0, transform[5],
+                transform[0] + read_x * transform[1], transform[1] * factor, 0.0,
+                transform[3] + read_y * transform[5], 0.0, transform[5] * factor,
             ],
             "crs_wkt": projection,
         }
         window = {
-            "xoff": xoff, "yoff": yoff, "width": win_width, "height": win_height,
+            "xoff": read_x, "yoff": read_y, "width": read_width, "height": read_height,
             "source_width": width, "source_height": height,
+            "resampling_factor": factor,
+            "resampling": (
+                None if factor == 1 else
+                "moyenne par blocs des pixels natifs valides ; pixel de travail valide "
+                "si au moins la moitié du bloc est valide"
+            ),
         }
-        nir_values = arrays.pop() if nir else None
-        return np.stack(arrays), nir_values, validity, grid, metadata, window
+        if nir:
+            return stacked[:3], stacked[3], validity, grid, metadata, window
+        return stacked, None, validity, grid, metadata, window
 
 
 def _aoi_mask(geometry, grid: dict):

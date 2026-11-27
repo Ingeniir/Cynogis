@@ -28,6 +28,8 @@ from ..core.landcover import (
     DelineationConfig,
     PreparationConfig,
     aoi_window,
+    coarse_window,
+    resampling_factor,
     resolve_output_parent,
     validate_nir_band,
     validate_rgb_bands,
@@ -276,12 +278,14 @@ def _build_preparation_step(
         output_parent: str | None,
         validity_policy: str,
         nir_band: int | None = None,
+        working_resolution_m: float | None = None,
 ) -> tuple[PrepareLandcover, list[str]]:
     """Capture les entrées sans transmettre d'objet QGIS à la tâche."""
     try:
         config = PreparationConfig(
             validity_policy=validity_policy,
             max_pixels=1_000_000,
+            working_resolution_m=working_resolution_m,
         )
     except ValueError as exc:
         raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
@@ -312,7 +316,8 @@ def _build_preparation_step(
     # Même fenêtre que prepare.py : seule l'emprise du périmètre est lue.
     extent, box = raster.extent(), geometry.boundingBox()
     try:
-        _, _, win_width, win_height = aoi_window(
+        factor = resampling_factor(working_resolution_m, raster.rasterUnitsPerPixelX())
+        window = aoi_window(
             (box.xMinimum(), box.xMaximum(), box.yMinimum(), box.yMaximum()),
             (extent.xMinimum(), raster.rasterUnitsPerPixelX(), 0.0,
              extent.yMaximum(), 0.0, -raster.rasterUnitsPerPixelY()),
@@ -320,12 +325,15 @@ def _build_preparation_step(
         )
     except ValueError as exc:
         _reject(str(exc))
+    _, _, win_width, win_height = coarse_window(*window, factor)
     if win_width * win_height > config.max_pixels:
         limit = f"{config.max_pixels:_}".replace("_", " ")
+        native = raster.rasterUnitsPerPixelX()
         _reject(
-            f"La fenêtre du périmètre couvre {win_width} x {win_height} pixels : "
-            f"cette version est limitée à {limit} pixels dans l'emprise du "
-            "périmètre (le raster entier peut être plus grand)."
+            f"La fenêtre du périmètre couvre {win_width} x {win_height} pixels de "
+            f"travail : cette version est limitée à {limit} pixels dans l'emprise du "
+            "périmètre (le raster entier peut être plus grand). Réduire le périmètre "
+            f"ou augmenter working_resolution_m (ex. {native * 2 * factor:g} m)."
         )
     bands = validate_rgb_bands(rgb_bands, raster.bandCount())
     try:
@@ -356,6 +364,12 @@ def _build_preparation_step(
             f"La bande {nir} est déclarée proche infrarouge par l'utilisateur, "
             "pas reconnue ; son masque NoData restreint aussi validity_mask."
         )
+
+    if factor > 1:
+        warnings.append(
+            f"Résolution de travail {working_resolution_m:g} m (blocs de {factor} x "
+            f"{factor} pixels natifs, moyenne des pixels valides) : les éléments plus "
+            "fins que ce pixel ne sont plus distingués.")
 
     if inspection.data["aoi"]["extends_outside_raster_extent"]:
         warnings.append(
@@ -413,6 +427,13 @@ def _build_preparation_step(
         "orthophoto IRC RGB + PIR), exportée dans image_nir.tif.",
         required=False, minimum=1,
     ),
+    "working_resolution_m": Param(
+        "number",
+        "Taille de pixel de travail facultative en mètres, multiple entier de la "
+        "résolution native (ex. 2 pour une orthophoto à 0,5 m) : moyenne par blocs, "
+        "pour couvrir une zone plus grande sous la limite d'un million de pixels.",
+        required=False,
+    ),
     "output_parent": Param("string", _OUTPUT_PARENT_HELP, required=False),
 })
 def prepare_landcover_inputs(
@@ -422,6 +443,7 @@ def prepare_landcover_inputs(
     rgb_bands: list[int],
     validity_policy: str,
     nir_band: int | None = None,
+    working_resolution_m: float | None = None,
     output_parent: str | None = None,
 ) -> Steps:
     """Prépare les entrées OBIA dans un nouveau dossier, sans segmentation.
@@ -431,7 +453,8 @@ def prepare_landcover_inputs(
     fourni dans image_nir.tif, les autres bandes sont ignorées), de taille
     quelconque : seule la fenêtre
     couvrant l'emprise du périmètre est lue, limitée à un million de pixels
-    (≈ 25 ha à 0,5 m). Les sorties sont sur la grille de cette fenêtre.
+    (≈ 25 ha à 0,5 m natifs, ≈ 400 ha avec working_resolution_m = 2). Les sorties
+    sont sur la grille de travail de cette fenêtre.
     Le périmètre doit déjà partager le SCR projeté métrique du raster.
     Produit les rasters de préparation et leur manifeste, sans modifier
     la source ni charger de couche. Exécution par job avec annulation
@@ -446,6 +469,7 @@ def prepare_landcover_inputs(
         output_parent=output_parent,
         validity_policy=validity_policy,
         nir_band=nir_band,
+        working_resolution_m=working_resolution_m,
     )
 
     report = yield step
