@@ -67,6 +67,8 @@ def test_real_chaine_complete_jusqu_a_la_couche():
             assert set(project.mapLayers()) - before == {layer.id()}
             assert layer.featureCount() == data["diagnostics"]["units"] >= 1
             assert {"unit_id", "area_plan_m2", "red_mean"} <= set(layer.fields().names())
+            assert "ndvi_mean" not in layer.fields().names()          # préparation sans PIR
+            assert data["ndvi"] is None and not any("NDVI" in w for w in final.warnings)
             areas = data["areas"]
             # 40 x 40 pixels de 0,5 m : 400 m² ; écart plan/ellipsoïdal < 0,1 % à La Réunion.
             assert areas["total_plan_m2"] == 400.0
