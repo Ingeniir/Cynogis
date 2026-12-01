@@ -8,6 +8,7 @@ from typing import Any
 from qgis.PyQt.QtCore import QTimer
 from qgis.PyQt.QtWidgets import QMessageBox, QWidget
 
+from ..core.errors import ToolError
 from ..core.policy import Confirmer
 from ..core.registry import ToolSpec
 
@@ -49,11 +50,18 @@ def register_detail_provider(tool_name: str, provider: Callable[[dict], list]) -
 
 
 def build_details(tool_name: str, params: dict) -> list[str]:
-    """Lignes de détail à afficher, jamais bloquantes en cas d'erreur."""
+    """Lignes de détail à afficher.
+
+    Une ToolError du provider (appel invalide : couche introuvable, critère refusé…)
+    remonte et refuse l'appel avant la fenêtre de confirmation : un provider peut
+    seulement bloquer un appel, jamais l'autoriser. Toute autre erreur est avalée.
+    """
     provider = DETAIL_PROVIDERS.get(tool_name)
     if provider is None:
         return []
     try:
         return [str(line) for line in provider(params or {})]
-    except Exception:  # le détail ne doit jamais empêcher la confirmation
+    except ToolError:
+        raise                # refus anticipé, même code d'erreur que le handler
+    except Exception:        # un bug du détail ne doit jamais empêcher la confirmation
         return []
