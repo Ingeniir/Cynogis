@@ -6,10 +6,10 @@ suppression s'il est hors de la racine OBIA (chemin résolu : liens et jonctions
 neutralisés), sans manifeste OBIA, s'il contient un lien ou une jonction, s'il
 contient la source d'une couche du projet, ou s'il est référencé par un run conservé.
 
-Références entre runs : seul segmentation.json cite le dossier de sa préparation
-(preparation.directory). features.json et delineation.json ne citent leurs entrées que
-par empreinte (inputs_sha256) : ponytail: dépendances non suivies pour eux, ajouter le
-chemin des dossiers d'entrée à leurs manifestes si la traçabilité l'exige.
+Références entre runs : segmentation.json cite sa préparation (preparation.directory),
+features.json et delineation.json leurs dossiers d'entrée (input_directories). Les
+manifestes antérieurs à input_directories n'ont que des empreintes (inputs_sha256) :
+pour eux, aucun parent connu, comme avant.
 """
 from __future__ import annotations
 
@@ -71,13 +71,21 @@ def _tree_size(directory: Path) -> tuple[int, bool]:
 
 
 def _parents(manifest: Path) -> tuple[Path, ...]:
-    """Dossiers parents cités par le manifeste (aucun si illisible)."""
+    """Dossiers parents cités par le manifeste (aucun si illisible ou ancien format)."""
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        parent = data["preparation"]["directory"]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
         return ()
-    return (Path(parent),) if isinstance(parent, str) and parent else ()
+    if not isinstance(data, dict):
+        return ()
+    cited = []
+    preparation = data.get("preparation")
+    if isinstance(preparation, dict):
+        cited.append(preparation.get("directory"))
+    inputs = data.get("input_directories")
+    if isinstance(inputs, dict):
+        cited.extend(inputs.values())
+    return tuple(Path(p) for p in cited if isinstance(p, str) and p)
 
 
 def _run(path: Path, root: Path) -> OutputRun:

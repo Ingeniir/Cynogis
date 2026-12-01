@@ -340,7 +340,11 @@ def persist_delineation(
         report = {
             "schema_version": 1, "scope": "unclassified_delineation", "status": "complete",
             "run_id": run.name, "output_directory": str(run),
-            "inputs_sha256": before, "configuration": asdict(config), "grid": grid,
+            "inputs_sha256": before,
+            # Dossiers d'entrée : chaîne de dépendances lue par la purge des sorties.
+            "input_directories": {"preparation": str(prep), "segmentation": str(seg),
+                                  "features": str(feat)},
+            "configuration": asdict(config), "grid": grid,
             "pixel_size_m": resolution, "layer_name": LAYER_NAME,
             "versions": {"numpy": np.__version__, "gdal": gdal.VersionInfo("RELEASE_NAME")},
             "diagnostics": {
