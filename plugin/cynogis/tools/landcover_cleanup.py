@@ -192,10 +192,7 @@ def purge_landcover_outputs(run_ids: list[str] | None = None,
 
 
 def _purge_details(params: dict) -> list[str]:
-    try:
-        selected, refused = _selection(params)
-    except ToolError as exc:
-        return [f"Refus : {exc.message}"]
+    selected, refused = _selection(params)   # ToolError : appel refusé avant confirmation
     lines = [f"Dossiers supprimés : {len(selected)} "
              f"({_mb(sum(run.size_bytes for run in selected))})"]
     lines += [f"  {run.kind} : {run.path}" for run in selected[:20]]
