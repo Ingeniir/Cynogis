@@ -37,6 +37,7 @@ from .common import (
     distance_area,
     get_vector_layer,
     require_field,
+    require_projected,
     source_path,
     to_json_value,
 )
@@ -178,6 +179,7 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
     après simplification (topology_ok) et la conservation de la surface totale. Refuse une
     couverture brute non conforme."""
     layer = get_vector_layer(layer_id)
+    require_projected(layer.crs())       # tolérance en mètres, surfaces : avant toute sortie
     require_field(layer, UNIT_FIELD)
     require_field(layer, CODE_FIELD)
     _require_algorithms()
