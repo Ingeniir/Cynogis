@@ -83,3 +83,12 @@ def test_node_grid_rings_handles_vertical_edges_and_holes():
     right = [[(1.5, 1), (2, 1), (2, 2), (1.5, 2), (1.5, 1)]]
     noded = node_grid_rings([[outer, hole], left, right])
     assert noded[0][1] == [(1, 1), (1, 2), (1.5, 2), (2, 2), (2, 1), (1.5, 1), (1, 1)]
+
+
+def test_node_grid_rings_is_idempotent():
+    """Une couverture déjà exacte (sortie neuve de delineate) : aucun sommet ajouté."""
+    polygons = [[[(0, 0), (2, 0), (2, 1), (0, 1), (0, 0)]],
+                [[(0, 1), (1, 1), (1, 2), (0, 2), (0, 1)]],
+                [[(1, 1), (2, 1), (2, 2), (1, 2), (1, 1)]]]
+    once = node_grid_rings(polygons)
+    assert node_grid_rings(once) == once
