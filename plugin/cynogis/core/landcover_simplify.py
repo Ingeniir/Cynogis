@@ -20,7 +20,7 @@ from itertools import pairwise
 Point = tuple[float, float]
 Ring = list[Point]
 
-DEFAULT_TOLERANCE_PX = 1.5
+DEFAULT_TOLERANCE_PX = 1.0     # marches d'un pixel effacées dès ~0,71 px
 MAX_TOLERANCE_PX = 10.0
 AREA_DRIFT_WARN = 0.02          # écart relatif de surface d'une classe signalé au-delà
 TOTAL_ABS_TOL_M2 = 0.01         # bruit de calcul toléré sur la surface totale
@@ -76,7 +76,7 @@ def _positive(value: object) -> bool:
 
 
 def resolve_tolerance(tolerance_m: float | None, pixel_size_m: float) -> float:
-    """Tolérance en mètres : 1,5 pixel si omise, sinon ]0, 10 pixels]. ValueError sinon."""
+    """Tolérance en mètres : 1 pixel si omise, sinon ]0, 10 pixels]. ValueError sinon."""
     if not _positive(pixel_size_m):
         raise ValueError("Taille de pixel de la délimitation absente ou invalide.")
     if tolerance_m is None:

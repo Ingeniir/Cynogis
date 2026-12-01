@@ -77,7 +77,7 @@ def _pixel_size(layer: QgsVectorLayer) -> float:
 
 
 def _validate(layer: QgsVectorLayer, gap_width: float) -> Steps:
-    """(couverture valide, nombre d'unités ayant des arêtes invalides).
+    """(couverture valide, géométries des arêtes invalides, une par unité en défaut).
 
     native:coveragevalidate renvoie une entité par unité, de géométrie vide si l'unité
     est saine : seules les géométries non vides comptent. Sa sortie arrive sous la clé
@@ -86,9 +86,18 @@ def _validate(layer: QgsVectorLayer, gap_width: float) -> Steps:
     results = yield AlgCall(VALIDATE, {"INPUT": layer, "GAP_WIDTH": gap_width,
                                        "INVALID_EDGES": "memory:"})
     edges = results.get("INVALID_EDGES") or results.get("OUTPUT")
-    count = (sum(1 for f in edges.getFeatures() if not f.geometry().isEmpty())
-             if isinstance(edges, QgsVectorLayer) else 0)
-    return bool(results.get("IS_VALID")), count
+    bad = ([f.geometry() for f in edges.getFeatures() if not f.geometry().isEmpty()]
+           if isinstance(edges, QgsVectorLayer) else [])
+    return bool(results.get("IS_VALID")), bad
+
+
+def _created(after: list[QgsGeometry], before: list[QgsGeometry],
+             tolerance: float) -> list[QgsGeometry]:
+    """Défauts de la couche simplifiée absents de la brute (à plus de tolerance d'eux)."""
+    if not before:
+        return after
+    known = QgsGeometry.unaryUnion(before)
+    return [geometry for geometry in after if geometry.distance(known) > tolerance]
 
 
 def _noded_copy(layer: QgsVectorLayer) -> Steps:
@@ -179,13 +188,17 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
         raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
 
     coverage, inserted = yield from _noded_copy(layer)
-    raw_ok, raw_edges = yield from _validate(coverage, 0.0)
+    raw_ok, raw_bad = yield from _validate(coverage, 0.0)
     if not raw_ok:
         raise ToolError(ErrorCode.INVALID_GEOMETRY,
-                        f"Couverture brute non conforme ({raw_edges} unités avec recouvrements "
-                        "ou limites non jointives, même après réinsertion des nœuds) : "
-                        "simplification refusée, aucune sortie.",
-                        {"units_with_invalid_edges": raw_edges})
+                        f"Couverture brute non conforme ({len(raw_bad)} unités avec "
+                        "recouvrements ou limites non jointives, même après réinsertion des "
+                        "nœuds) : simplification refusée, aucune sortie.",
+                        {"units_with_invalid_edges": len(raw_bad)})
+    # Même contrôle avant et après (trous plus étroits qu'un demi-pixel) : seuls les
+    # défauts apparus avec la simplification comptent dans topology_ok.
+    gap = 0.5 * pixel
+    _, preexisting = yield from _validate(coverage, gap)
 
     result = yield from run_to_project(
         SIMPLIFY, {"INPUT": coverage, "TOLERANCE": tolerance,
@@ -193,9 +206,9 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
         f"{layer.name()}_simplifiee")
     output = result.data["outputs"][0]
     simplified = QgsProject.instance().mapLayer(output["layer_id"])
-    # Trous plus étroits qu'un demi-pixel : forcément créés par la simplification, une
-    # zone non analysée de la grille fait au moins un pixel de large.
-    topology_ok, edges = yield from _validate(simplified, 0.5 * pixel)
+    _, after = yield from _validate(simplified, gap)
+    created = _created(after, preexisting, tolerance)
+    topology_ok = not created
 
     raw_units, raw_items = yield from _read_units(layer, "lecture des unités brutes")
     new_units, new_items = yield from _read_units(simplified, "lecture des unités simplifiées")
@@ -209,9 +222,12 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
 
     warnings = list(result.warnings)
     if not topology_ok:
-        warnings.append(f"Défauts topologiques après simplification ({edges} unités : "
+        warnings.append(f"Défauts créés par la simplification ({len(created)} unités : "
                         "trous étroits ou limites non jointives) : couche conservée mais à "
                         "contrôler (topology_ok=false) ; réduire tolerance_m.")
+    if preexisting:
+        warnings.append(f"Défauts préexistants dans la délimitation ({len(preexisting)} "
+                        f"unités : trous plus étroits que {gap:g} m), hors topology_ok.")
     if units["missing"] or units["added"]:
         warnings.append(f"Unités différentes entre brut et simplifié : disparues "
                         f"{units['missing'][:20]}, ajoutées {units['added'][:20]} (unit_id).")
@@ -231,7 +247,9 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
             "tolerance_m": tolerance, "pixel_size_m": pixel,
             "tolerance_px": tolerance / pixel,
             "preserve_boundary": preserve_boundary,
-            "topology_ok": topology_ok, "units_with_invalid_edges": edges,
+            "topology_ok": topology_ok,
+            "defects_created": len(created), "defects_preexisting": len(preexisting),
+            "gap_width_m": gap,
             "nodes_inserted": inserted,
             "units": {"raw": len(raw_units), "simplified": len(new_units), **units},
             "areas_by_class": per_class,
