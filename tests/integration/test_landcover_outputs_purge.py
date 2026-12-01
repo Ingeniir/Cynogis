@@ -45,6 +45,7 @@ from cynogis.core.registry import ToolRegistry  # noqa: E402
 cleanup = pytest.importorskip("cynogis.tools.landcover_cleanup",
                               reason="module du Lot 8 absent")
 from cynogis.tools.landcover_guard import acquire_landcover_guard  # noqa: E402
+from cynogis.ui.confirm import build_details  # noqa: E402
 
 gdal.UseExceptions()
 ogr.UseExceptions()
@@ -112,6 +113,9 @@ class Env:
         self.dispatcher = Dispatcher(registry, policy=policy, audit=AuditLog(root / "audit"))
 
     def _confirm(self, spec, params) -> bool:
+        # Même ordre que ui/confirm.py::make_confirmer : détails (qui peuvent refuser),
+        # puis fenêtre. Seule la fenêtre est simulée.
+        build_details(spec.name, params)
         self.confirmations.append({"tool": spec.name, "params": dict(params)})
         return self.accept
 
@@ -331,9 +335,7 @@ def test_t4_refus_sans_critere_valide(env, params):
     assert snapshot(env.root / "projet") == before
 
 
-@pytest.mark.xfail(strict=True, reason="défaut ouvert : Dispatcher.dispatch confirme "
-                   "(policy.check) avant la validation métier du handler (_selection)")
-@pytest.mark.parametrize("params", [{}, {"older_than_days": 0}],
+@pytest.mark.parametrize("params", [{}, {"older_than_days": 0}, {"run_ids": ["../x"]}],
                          ids=lambda p: json.dumps(p, ensure_ascii=True))
 def test_t4_pas_de_confirmation_pour_un_appel_invalide(env, params):
     """Plan validé : la boîte de confirmation ne s'ouvre pas pour un appel invalide."""
