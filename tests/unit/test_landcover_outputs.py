@@ -12,6 +12,7 @@ from cynogis.core.landcover_outputs import (
     describe,
     scan_runs,
     select_runs,
+    usable_root,
 )
 
 NOW = time.time()
@@ -80,7 +81,7 @@ def test_bad_run_id_is_refused(root, run_id):
         _select(root, run_ids=[run_id])
 
 
-@pytest.mark.parametrize("days", [-1, True, 1.5])
+@pytest.mark.parametrize("days", [0, -1, True, 1.5])  # 0 : tout serait sélectionné
 def test_bad_older_than_days_is_refused(root, days):
     with pytest.raises(ValueError):
         _select(root, older_than_days=days)
@@ -162,3 +163,13 @@ def test_describe_lists_what_the_ai_needs(root):
     assert set(info) == {"run_id", "type", "date", "size_mb", "manifest",
                          "used_by_layers", "purge_refusal", "path"}
     assert info["manifest"] is True and info["purge_refusal"] is None
+
+
+def test_root_that_is_a_junction_is_ignored(tmp_path):
+    target = tmp_path / "ailleurs"
+    _make(target, "obia_x", "preparation.json")
+    link = tmp_path / "obia"
+    _junction(link, target)
+    assert usable_root(link) is None
+    assert usable_root(target) == target.resolve()
+    assert usable_root(tmp_path / "absent") is None
