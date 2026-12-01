@@ -28,6 +28,7 @@ from .tools import (
     habref,
     impacts,
     landcover,
+    landcover_cleanup,
     landcover_quality,
     landscape,
     layers,
@@ -56,6 +57,7 @@ DATA_DIR = Path.home() / ".cynogis"
 MENU = "&Cynogis"
 TOOL_MODULES = (system, layers, features, measures, tabular, overlaps, geoprocessing, algorithms,
                 editing, shapefiles, coefficients, landscape, landcover, landcover_quality,
+                landcover_cleanup,
                 terrain, styling, export,
                 proximity, referentials, webservices, fielddata, taxref, habref,
                 stakes, density, sampling, atlas, zoning,
