@@ -12,9 +12,9 @@ from cynogis.core.landcover_simplify import (
 )
 
 
-def test_default_tolerance_is_one_and_a_half_pixel():
-    assert resolve_tolerance(None, 0.5) == 0.75
-    assert resolve_tolerance(None, 1.0) == 1.5
+def test_default_tolerance_is_one_pixel():
+    assert resolve_tolerance(None, 0.5) == 0.5
+    assert resolve_tolerance(None, 1.0) == 1.0
 
 
 def test_tolerance_bounds_in_pixels():
