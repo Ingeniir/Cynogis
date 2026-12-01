@@ -91,6 +91,16 @@ def _run(path: Path, root: Path) -> OutputRun:
         parents=_parents(manifest) if manifest else ())
 
 
+def usable_root(candidate: Path) -> Path | None:
+    """Racine candidate résolue, None si absente ou si elle est un lien ou une jonction.
+
+    Contrôle fait AVANT resolve() : une racine-jonction ferait parcourir sa cible.
+    """
+    if candidate.is_symlink() or os.path.isjunction(candidate) or not candidate.is_dir():
+        return None
+    return candidate.resolve()
+
+
 def scan_runs(root: Path) -> list[OutputRun]:
     """Dossiers OBIA sous la racine (y compris dans ses sous-dossiers), triés par date.
 
@@ -171,8 +181,9 @@ def select_runs(
             raise ValueError(f"run_id invalide (nom de dossier simple attendu) : {run_id!r}")
     if older_than_days is not None and (
             isinstance(older_than_days, bool) or not isinstance(older_than_days, int)
-            or older_than_days < 0):
-        raise ValueError("older_than_days doit être un entier positif ou nul.")
+            or older_than_days < 1):
+        # 0 sélectionnerait tous les runs : purge totale implicite.
+        raise ValueError("older_than_days doit être un entier supérieur ou égal à 1.")
 
     sources = list(sources)
     wanted = None if run_ids is None else {r.strip() for r in run_ids}

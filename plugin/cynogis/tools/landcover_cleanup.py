@@ -15,7 +15,13 @@ from qgis.PyQt.QtCore import QCoreApplication
 from ..core.cleanup import run_cleanup_steps
 from ..core.dispatcher import ToolResult
 from ..core.errors import ErrorCode, ToolError
-from ..core.landcover_outputs import OutputRun, describe, scan_runs, select_runs
+from ..core.landcover_outputs import (
+    OutputRun,
+    describe,
+    scan_runs,
+    select_runs,
+    usable_root,
+)
 from ..core.registry import Level, tool
 from ..core.schema import Param
 from ..ui.confirm import register_detail_provider
@@ -34,8 +40,9 @@ def _roots() -> list[Path]:
     candidates.append(FALLBACK_DIR / OBIA_DIRNAME)
     roots: list[Path] = []
     for candidate in candidates:
-        if candidate.is_dir() and candidate.resolve() not in roots:
-            roots.append(candidate.resolve())
+        root = usable_root(candidate)        # lien ou jonction : ignorée
+        if root is not None and root not in roots:
+            roots.append(root)
     return roots
 
 
@@ -104,7 +111,8 @@ def _delete_run(run: OutputRun, deleted: list[str], partial: list[str]) -> None:
        manifeste et peut être purgé à nouveau (run_id = nom renommé).
     """
     manifest = run.manifest
-    assert manifest, "run sans manifeste : refusé par select_runs"
+    if not manifest:                         # refusé par select_runs : ne doit pas arriver
+        raise OSError("run sans manifeste OBIA, rien supprimé")
     _release_ogr(run.path)
     tomb = run.path.with_name(f"{run.path.name}.purge-{uuid4().hex[:8]}")
     try:
@@ -144,7 +152,7 @@ def list_landcover_outputs() -> dict:
                      "list_landcover_outputs).", required=False, default=None,
                      items="string"),
     "older_than_days": Param("integer", "Supprime les dossiers dont le manifeste date "
-                             "d'au moins ce nombre de jours.", required=False,
+                             "d'au moins ce nombre de jours (entier >= 1).", required=False,
                              default=None),
 })
 def purge_landcover_outputs(run_ids: list[str] | None = None,
