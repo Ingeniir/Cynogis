@@ -173,3 +173,35 @@ def test_root_that_is_a_junction_is_ignored(tmp_path):
     assert usable_root(link) is None
     assert usable_root(target) == target.resolve()
     assert usable_root(tmp_path / "absent") is None
+
+
+def _chain(root):
+    prep = _make(root, "obia_a", "preparation.json")
+    seg = _make(root, "segmentation_b", "segmentation.json",
+                content={"preparation": {"directory": str(prep)}})
+    feat = _make(root, "features_c", "features.json", content={
+        "input_directories": {"preparation": str(prep), "segmentation": str(seg)}})
+    _make(root, "delineation_d", "delineation.json", content={
+        "input_directories": {"preparation": str(prep), "segmentation": str(seg),
+                              "features": str(feat)}})
+    return prep, seg, feat
+
+
+def test_full_chain_protects_every_parent(root):
+    _, seg, feat = _chain(root)
+    selected, refused = _select(root, run_ids=["features_c"])
+    assert selected == set() and refused[str(feat)] == "référencé par delineation_d"
+    selected, refused = _select(root, run_ids=["segmentation_b"])
+    assert selected == set() and refused[str(seg)].startswith("référencé par ")
+    everything = ["obia_a", "segmentation_b", "features_c", "delineation_d"]
+    assert _select(root, run_ids=everything)[0] == set(everything)
+
+
+def test_old_manifests_without_input_directories_have_no_parent(root):
+    _make(root, "segmentation_b", "segmentation.json")            # ancien : pas de chemin
+    _make(root, "features_c", "features.json", content={"inputs_sha256": {"x": "y"}})
+    _make(root, "delineation_d", "delineation.json",
+          content={"input_directories": ["pas", "un", "dict"]})   # malformé : ignoré
+    assert all(run.parents == () for run in scan_runs(root))
+    assert _select(root, run_ids=["segmentation_b", "features_c"])[0] == {
+        "segmentation_b", "features_c"}
