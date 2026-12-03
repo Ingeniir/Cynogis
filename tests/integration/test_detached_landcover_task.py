@@ -25,7 +25,6 @@ import contextlib
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -51,6 +50,7 @@ if _QGS is None:
     _QGS.initQgis()
 
 import numpy as np  # noqa: E402
+from _temp_root import TempRoot, module_fixture  # noqa: E402
 from osgeo import gdal, ogr, osr  # noqa: E402
 from qgis.core import QgsTask  # noqa: E402
 
@@ -65,6 +65,10 @@ from cynogis.landcover_processing import prepare as preparation  # noqa: E402
 from cynogis.tools.landcover_guard import _PROPERTY_NAME as GUARD  # noqa: E402
 from cynogis.tools.landcover_step_tasks import LandcoverStepTask  # noqa: E402
 from cynogis.tools.tasks import ProcessingExecutor  # noqa: E402
+
+TMP = TempRoot("cynogis_detached_test_")  # effacé en fin de fichier si tout passe
+if __name__ != "__main__":
+    _clean_temp_root = module_fixture(pytest, TMP)
 
 GRID = (341000.0, 0.5, 0.0, 7642400.0, 0.0, -0.5)
 STOP = threading.Event()            # débloque tout traitement contrôlé au nettoyage
@@ -167,7 +171,7 @@ def wait_done(job, executor):
 
 
 def test_real_task_success_after_detach_is_not_published():
-    sample = make_sample(Path(tempfile.mkdtemp(prefix="cynogis_detach_ok_")))
+    sample = make_sample(TMP.new("cynogis_detach_ok_"))
     with isolated():
         executor, manager, job, published, finisher_calls = start_job(sample)
         assert not guard_free()
@@ -187,7 +191,7 @@ def test_real_task_success_after_detach_is_not_published():
 
 
 def test_real_task_cancel_after_detach_confirms_on_callback():
-    sample = make_sample(Path(tempfile.mkdtemp(prefix="cynogis_detach_cancel_")))
+    sample = make_sample(TMP.new("cynogis_detach_cancel_"))
     entered = threading.Event()
 
     def controlled(*, control, **_kwargs):
@@ -215,7 +219,7 @@ def test_real_task_cancel_after_detach_confirms_on_callback():
 
 
 def test_real_task_error_after_detach_stays_failed():
-    sample = make_sample(Path(tempfile.mkdtemp(prefix="cynogis_detach_error_")))
+    sample = make_sample(TMP.new("cynogis_detach_error_"))
 
     def failing(**_kwargs):
         raise OSError("disque plein (test)")
@@ -247,7 +251,7 @@ def expect_busy_start(executor, sample):
 
 
 def test_real_task_queued_already_holds_guard():
-    sample = make_sample(Path(tempfile.mkdtemp(prefix="cynogis_guard_queued_")))
+    sample = make_sample(TMP.new("cynogis_guard_queued_"))
     pool = QgsApplication.taskManager().threadPool()
     saved_threads = pool.maxThreadCount()
     blocker_running, blocker_release = threading.Event(), threading.Event()
@@ -311,7 +315,7 @@ def make_obia_dispatcher(name, sample, audit_dir):
 
 
 def test_real_task_dispatchers_share_guard_across_detach():
-    root = Path(tempfile.mkdtemp(prefix="cynogis_guard_dispatchers_"))
+    root = TMP.new("cynogis_guard_dispatchers_")
     sample = make_sample(root)
     entered, allow_finish = threading.Event(), threading.Event()
 
@@ -370,5 +374,6 @@ if __name__ == "__main__":
             traceback.print_exc()
         else:
             print(f"PASS {name}")
+    TMP.close(failed=bool(failed))
     print(f"{len(tests) - failed} réussis, {failed} échoués")
     sys.exit(1 if failed else 0)
