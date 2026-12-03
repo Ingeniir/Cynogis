@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import hashlib
 import inspect
 import json
@@ -50,7 +51,7 @@ else:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from qgis.core import QgsApplication, QgsProject
+from qgis.core import QgsApplication, QgsProject, QgsRasterLayer
 from qgis.PyQt.QtCore import QCoreApplication, QObject
 
 _QGS = QgsApplication.instance()
@@ -216,9 +217,32 @@ def environment():
         app.setProperty(GUARD, saved)
         project.removeMapLayers(list(set(project.mapLayers()) - layers_before))
         if succeeded:
-            shutil.rmtree(env.root)
+            _remove_tree(env.root)
         else:
             print(f"dossier de l'essai conservé : {env.root}", file=sys.stderr, flush=True)
+
+
+def _remove_tree(root: Path, timeout: float = 5.0) -> None:
+    """Efface le dossier temporaire de l'essai.
+
+    Après apply_landscape_style ou check_landscape, QGIS peut garder le GeoPackage des
+    unités ouvert même une fois la couche retirée du projet (connexion OGR partagée) :
+    nouvelles tentatives, puis dossier laissé dans %TEMP% avec un message, sans faire
+    échouer l'essai. ponytail: à traiter pour l'outil de nettoyage des dossiers (Lot 6).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        QCoreApplication.processEvents()
+        gc.collect()
+        try:
+            shutil.rmtree(root)
+            return
+        except PermissionError as exc:
+            if time.monotonic() > deadline:
+                print(f"dossier temporaire non effacé (fichier encore ouvert par QGIS) : "
+                      f"{exc.filename}", file=sys.stderr, flush=True)
+                return
+            time.sleep(0.2)
 
 
 def request(method, **params):
@@ -527,7 +551,9 @@ def test_real_end_to_end_with_layer_and_audit():
         assert abs(areas["total_ellipsoidal_m2"] - 400.0) < 0.4
         assert "ellipso" in areas["total_ellipsoidal_method"]
         assert "plane" in areas["total_plan_method"]
-        assert any("non classées" in w for w in final.warnings)
+        assert any("PROPOSÉES" in w for w in final.warnings)
+        assert {"pays_code", "pays_lib", "pays_grp", "score", "statut"} <= set(
+            layer.fields().names())
 
         # Le refus BUSY ci-dessus est audité : une seule réussite, avec tous les fichiers.
         entries = [e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
@@ -562,6 +588,41 @@ def test_real_unsaved_project_fallback_warning_reaches_final_response():
         entries = [e for e in audit.recent(10) if e["tool"] == TOOL]
         assert len(entries) == 1 and entries[0]["ok"]
         assert env.outputs() == [] and guard_free()
+
+
+def test_real_landscape_tools_work_on_obia_output():
+    """Lot 3 : apply_landscape_style, landscape_metrics et check_landscape acceptent la
+    couche OBIA classée (champ pays_code)."""
+    with environment() as env:
+        dispatcher, _ = env.dispatcher()
+        started = dispatcher.dispatch(request(TOOL, **params(env, min_mapping_area_m2=5.0)))
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        layer_id = final.data["layer"]["layer_id"]
+
+        styled = dispatcher.dispatch(request("apply_landscape_style", layer_id=layer_id))
+        assert styled.ok, styled.error
+        assert not any("hors nomenclature" in w for w in styled.warnings), styled.warnings
+        metrics = dispatcher.dispatch(request("landscape_metrics", layer_id=layer_id,
+                                              class_field="pays_code"))
+        assert metrics.ok, metrics.error
+
+        ndvi_path = env.root / "ndvi.tif"
+        dataset = gdal.GetDriverByName("GTiff").Create(str(ndvi_path), SIZE, SIZE, 1,
+                                                       gdal.GDT_Float32)
+        try:
+            dataset.SetGeoTransform(GRID)
+            dataset.SetProjection(_wkt())
+            dataset.GetRasterBand(1).Fill(0.5)
+        finally:
+            dataset.Close()
+        ndvi = QgsRasterLayer(str(ndvi_path), "ndvi", "gdal")
+        assert ndvi.isValid()
+        QgsProject.instance().addMapLayer(ndvi)
+        checked = dispatcher.dispatch(request("check_landscape", layer_id=layer_id,
+                                              ndvi_layer_id=ndvi.id(), select=False))
+        assert checked.ok, checked.error
+        assert checked.data["checked"] + checked.data["unchecked_classes"] >= 1
 
 
 # --- 8. Préparation incomplète ou manifeste invalide : échec dans la tâche ------------------

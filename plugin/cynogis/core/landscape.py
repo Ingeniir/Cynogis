@@ -46,6 +46,7 @@ class LandscapeClass:
 
 
 GROUPS = {
+    "0": "Indéterminé",
     "1": "Territoires artificialisés",
     "2": "Territoires agricoles",
     "3": "Forêts et milieux semi-naturels",
@@ -54,6 +55,19 @@ GROUPS = {
 }
 
 CLASSES: tuple[LandscapeClass, ...] = (
+    # --- Grands postes non détaillés ----------------------------------------
+    # Produits par la classification automatique OBIA (règles déterministes) quand le
+    # détail n'est pas décidable sur l'image ; sans mot-clé : jamais proposés par
+    # suggest_mapping à partir d'une valeur de terrain.
+    LandscapeClass("0", "Indéterminé (à classer)", "0", "commun", (), "#cccccc",
+                   "Unité que les règles automatiques n'ont pas su rattacher : à classer."),
+    LandscapeClass("1", "Territoires artificialisés (non détaillé)", "1", "commun", (),
+                   "#e31a1c"),
+    LandscapeClass("2", "Territoires agricoles (non détaillé)", "2", "commun", (), "#ffd92f"),
+    LandscapeClass("3", "Forêts et milieux semi-naturels (non détaillé)", "3", "commun", (),
+                   "#1a9641"),
+    LandscapeClass("4", "Zones humides (non détaillé)", "4", "commun", (), "#35978f"),
+    LandscapeClass("5", "Surfaces en eau (non détaillé)", "5", "commun", (), "#2166ac"),
     # --- 1. Territoires artificialisés ------------------------------------
     LandscapeClass("1.1.1", "Tissu urbain dense", "1", "commun",
                    ("urbain", "ville", "centre", "bourg", "agglomeration"), "#d7191c"),

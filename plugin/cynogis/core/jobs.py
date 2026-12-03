@@ -131,10 +131,13 @@ class DelineateLandcover:
     output_parent: Path
     config: DelineationConfig
     label: str = "Délimitation des unités OBIA"
+    rules_path: Path | None = None   # None : règles de classification livrées
 
     def __post_init__(self) -> None:
         _absolute_paths(self, ("preparation_directory", "segmentation_directory",
                                "features_directory", "output_parent"))
+        if self.rules_path is not None:
+            _absolute_paths(self, ("rules_path",))
         if type(self.config) is not DelineationConfig:
             raise ValueError("config doit être une DelineationConfig exacte.")
 
