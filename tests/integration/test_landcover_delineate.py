@@ -208,3 +208,68 @@ def test_double_unite_morcelee_refusee(case, monkeypatch):
     with pytest.raises(RuntimeError, match="seul tenant"):
         _delineate(case)
     assert list(case["out"].iterdir()) == []
+
+
+# --- NDVI moyen par unité ------------------------------------------------------------------
+def test_real_ndvi_moyen_par_unite(tmp_path):
+    from test_landcover_persist import GRID, _full_aoi, _wkt
+
+    from cynogis.core.landcover import PreparationConfig
+    from cynogis.landcover_processing import persist
+    from cynogis.landcover_processing.prepare import prepare_native_inputs
+
+    height = width = 30
+    rgb = _texture(height, width)
+    nir = np.where(np.arange(height)[:, None] < 15, 220, 40).astype(np.uint8).repeat(width, 1)
+    source = tmp_path / "irc.tif"
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), width, height, 4, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_wkt())
+        for index, band in enumerate((rgb[..., 0], rgb[..., 1], rgb[..., 2], nir)):
+            dataset.GetRasterBand(index + 1).WriteArray(band)
+    finally:
+        dataset.Close()
+    for name in ("preparations", "segmentations", "features", "delineations"):
+        (tmp_path / name).mkdir()
+    prep = Path(prepare_native_inputs(
+        raster_path=source, aoi_wkb=_full_aoi(height, width), aoi_crs_wkt=_wkt(),
+        rgb_bands=[1, 2, 3], nir_band=4, output_parent=tmp_path / "preparations",
+        config=PreparationConfig(validity_policy="respect_source_masks"),
+    )["output_directory"])
+    seg = Path(persist.persist_segmentation(
+        preparation_directory=prep, output_parent=tmp_path / "segmentations")["output_directory"])
+    case = {"prep": prep, "seg": seg, "out": tmp_path / "features"}
+    case["feat"] = Path(_run_features(case)["output_directory"])
+    case["out"] = tmp_path / "delineations"
+
+    report = _delineate(case)
+    run = Path(report["output_directory"])
+    assert report["ndvi"]["field"] == "ndvi_mean"
+    assert report["ndvi"]["units_without_ndvi"] == 0
+    assert "nir" in report["inputs_sha256"]
+
+    regions = _band(run / "regions.tif")
+    red = rgb[..., 0].astype(float)
+    pixel_ndvi = (nir - red) / (nir + red)
+    dataset = ogr.Open(str(run / "delineation.gpkg"))
+    try:
+        layer = dataset.GetLayerByName(delineate.LAYER_NAME)
+        values = {f.GetField("unit_id"): f.GetField("ndvi_mean") for f in layer}
+    finally:
+        dataset = None
+    assert len(values) == report["diagnostics"]["units"]
+    for unit, value in values.items():
+        assert value == pytest.approx(pixel_ndvi[regions == unit].mean())
+        assert -1 <= value <= 1
+
+
+def test_real_sans_pir_pas_de_ndvi(case):
+    report = _delineate(case)
+    assert report["ndvi"] is None
+    dataset = ogr.Open(str(Path(report["output_directory"]) / "delineation.gpkg"))
+    try:
+        layer = dataset.GetLayerByName(delineate.LAYER_NAME)
+        assert layer.GetLayerDefn().GetFieldIndex("ndvi_mean") == -1
+    finally:
+        dataset = None

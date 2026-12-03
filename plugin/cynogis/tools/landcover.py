@@ -745,7 +745,9 @@ def delineate_landcover(
     unité) et delineation.json sous <projet>/mcp_outputs/obia/, puis ajoute la
     couche des unités au groupe « Cynogis ». Les unités sont des zones homogènes en
     couleur, pas des classes d'occupation du sol. Surfaces : plane projetée 2D par
-    unité (area_plan_m2) et total ellipsoïdal de référence.
+    unité (area_plan_m2) et total ellipsoïdal de référence. Si la préparation a une
+    bande PIR (nir_band), champ ndvi_mean : NDVI moyen par unité, relatif (valeurs
+    brutes de l'image, pas des réflectances).
     """
     try:
         config = DelineationConfig(color_distance_max=color_distance_max,
@@ -777,6 +779,14 @@ def delineate_landcover(
         "Limites en marches d'escalier sur la grille du raster, non simplifiées.",
         "Paramètres de fusion expérimentaux, pas une validation terrain.",
     ]
+    ndvi = report["ndvi"]
+    if ndvi:
+        warnings.append(
+            "ndvi_mean : NDVI calculé sur les valeurs brutes 8 bits de l'orthophoto, pas "
+            "sur des réflectances ; indice relatif, comparable seulement dans cette image.")
+        if ndvi["units_without_ndvi"]:
+            warnings.append(f"{ndvi['units_without_ndvi']} unités sans NDVI défini "
+                            "(PIR + rouge nul sur tous leurs pixels).")
     if diagnostics["isolated_small_units"]:
         warnings.append(
             f"{diagnostics['isolated_small_units']} unités isolées restent plus petites "
