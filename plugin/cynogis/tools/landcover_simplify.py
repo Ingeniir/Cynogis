@@ -1,6 +1,7 @@
 """Simplification topologique des unités OBIA : limites lissées sans trou ni recouvrement."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -17,6 +18,7 @@ from qgis.core import (
     QgsWkbTypes,
 )
 
+from .. import __version__
 from ..core.dispatcher import ToolResult
 from ..core.errors import ErrorCode, ToolError
 from ..core.jobs import AlgCall, Pacer, Steps
@@ -60,12 +62,14 @@ def _require_algorithms() -> None:
             "vers native:simplifygeometries, qui crée trous et recouvrements entre unités.")
 
 
-def _pixel_size(layer: QgsVectorLayer) -> float:
-    """Taille de pixel lue dans le delineation.json voisin du GeoPackage des unités."""
+def _pixel_size(layer: QgsVectorLayer) -> tuple[float, str]:
+    """(taille de pixel, sha256) du delineation.json voisin du GeoPackage des unités."""
     path = source_path(layer)
     manifest = Path(path).parent / "delineation.json" if path else None
+    raw = b""
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8")) if manifest else None
+        raw = manifest.read_bytes() if manifest else b""
+        data = json.loads(raw.decode("utf-8")) if manifest else None
     except (OSError, ValueError):
         data = None
     pixel = data.get("pixel_size_m") if isinstance(data, dict) else None
@@ -74,7 +78,18 @@ def _pixel_size(layer: QgsVectorLayer) -> float:
         raise ToolError(ErrorCode.INVALID_PARAMS,
                         f"{layer.name()} n'est pas une couche produite par delineate_landcover "
                         "(delineation.json absent ou incomplet à côté du GeoPackage).")
-    return float(pixel)
+    return float(pixel), hashlib.sha256(raw).hexdigest()
+
+
+def _write_sidecar(output_path: str, record: dict) -> str | None:
+    """<sortie>.simplification.json, jamais écrasé ; avertissement si impossible."""
+    sidecar = Path(output_path).with_suffix(".simplification.json")
+    try:
+        with open(sidecar, "x", encoding="utf-8") as handle:
+            json.dump(record, handle, ensure_ascii=False, indent=2)
+    except OSError as exc:
+        return f"Manifeste de simplification non écrit ({sidecar.name} : {exc})."
+    return None
 
 
 def _validate(layer: QgsVectorLayer, gap_width: float) -> Steps:
@@ -183,7 +198,7 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
     require_field(layer, UNIT_FIELD)
     require_field(layer, CODE_FIELD)
     _require_algorithms()
-    pixel = _pixel_size(layer)
+    pixel, manifest_sha256 = _pixel_size(layer)
     try:
         tolerance = resolve_tolerance(tolerance_m, pixel)
     except ValueError as exc:
@@ -242,6 +257,16 @@ def simplify_landcover(layer_id: str, tolerance_m: float | None = None,
     if preserve_boundary and not total_ok:
         warnings.append(f"Surface totale modifiée ({raw_total:.2f} → {new_total:.2f} m²) "
                         "alors que le contour devait être préservé.")
+    sidecar_warning = _write_sidecar(output["path"], {
+        "source": {"path": source_path(layer), "layer_name": layer.name()},
+        "output": output["path"],
+        "tolerance_m": tolerance, "tolerance_px": tolerance / pixel,
+        "preserve_boundary": preserve_boundary, "topology_ok": topology_ok,
+        "delineation_json_sha256": manifest_sha256,
+        "plugin_version": __version__,
+    })
+    if sidecar_warning:
+        warnings.append(sidecar_warning)
     return ToolResult(
         data={
             "layer": {k: output[k] for k in ("layer_id", "name", "path", "feature_count")},

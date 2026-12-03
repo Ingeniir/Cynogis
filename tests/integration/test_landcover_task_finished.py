@@ -314,8 +314,43 @@ def test_real_task_release_failure_keeps_guard_busy():
             spin(lambda: not executor._active)
 
 
+# --- 8. vraie tâche restée en file d'attente : échec propre, verrou relâché ----------------
+def test_real_task_stuck_in_queue_fails_job_and_releases_guard():
+    import threading
+
+    from qgis.core import QgsTask
+
+    pool = QgsApplication.taskManager().threadPool()
+    saved_max = pool.maxThreadCount()
+    gate = threading.Event()
+    blocker = QgsTask.fromFunction("bloqueur", lambda _t: gate.wait(30) or True)
+    executor = tasks_mod.ProcessingExecutor()
+    with isolated_guard() as app:
+        try:
+            pool.setMaxThreadCount(1)                       # le bloqueur occupe le pool
+            QgsApplication.taskManager().addTask(blocker)
+            assert spin(lambda: blocker.status() == QgsTask.TaskStatus.Running)
+            with patched(tasks_mod, "QUEUED_TIMEOUT_S", 0.3):
+                manager = JobManager(executor)
+                job = _obia_job(manager, [])
+                assert spin(lambda: job.status != "running", 10), "garde-fou inactif"
+
+            assert job.status == "failed" and manager.running is None
+            _result, error = job.response
+            assert isinstance(error, ToolError) and error.code == ErrorCode.PROCESSING_FAILED
+            assert "jamais démarrée" in str(error)
+            assert executor._active == set()
+            assert app.property(GUARD) in (None, "")        # verrou relâché
+        finally:
+            gate.set()
+            pool.setMaxThreadCount(saved_max)
+            from qgis.PyQt import sip  # détruit par deleteLater : fini
+            spin(lambda: sip.isdeleted(blocker) or blocker.status() in (
+                QgsTask.TaskStatus.Complete, QgsTask.TaskStatus.Terminated), 10)
+
+
 if __name__ == "__main__":
-    tests = [(name, fn) for name, fn in list(globals().items())
+    tests =[(name, fn) for name, fn in list(globals().items())
              if name.startswith("test_") and callable(fn)]
     failed = 0
     for name, fn in tests:
