@@ -342,6 +342,7 @@ def test_real_regles_personnalisees(case, tmp_path):
         "schema_version": 1, "name": "tout_artificialise", "version": "2", "status": "essai",
         "default_code": "0", "scales": {"brightness": 50},
         "validity": {"calibration_area": "essai", "pixel_size_m": {"min": 0, "max": 100},
+                     "target_segment_area_m2": {"min": 0, "max": 1e9},
                      "smoothing_m": {"min": 0, "max": 20},
                      "color_distance_max": {"min": 0, "max": 442},
                      "min_mapping_area_m2": {"min": 0, "max": 1e9},
