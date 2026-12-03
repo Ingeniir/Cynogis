@@ -6,5 +6,6 @@
   "min_per_stratum": 50,
   "z_95": 1.96,
   "reference_excluded_warning_rate": 0.10,
-  "default_seed": 2975
+  "default_seed": 2975,
+  "expected_crs": ["EPSG:2975", "EPSG:4471"]
 }

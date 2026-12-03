@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ if _QGS is None:
     _QGS.initQgis()
 
 from cynogis.core.errors import ErrorCode, ToolError  # noqa: E402
-from cynogis.core.jobs import run_now  # noqa: E402
+from cynogis.core.jobs import collecting, run_now  # noqa: E402
 from cynogis.tools.landcover_sampling import (  # noqa: E402
     estimate_landcover_accuracy,
     plan_landcover_sample,
@@ -124,6 +125,17 @@ def test_plan_refuses_geographic_crs(project):
         _plan(layer)
     assert error.value.code == ErrorCode.CRS_GEOGRAPHIC
     assert not (project / "mcp_outputs").exists()
+
+
+def test_plan_warns_outside_expected_crs(project):
+    # note() : avertissement rattaché à l'appel par le dispatcher (collecting).
+    notes = Counter()
+    with collecting(notes):
+        _plan(_map())
+    assert not any("hors des SCR" in w for w in notes)
+    with collecting(notes):
+        _plan(_map("EPSG:32740"))  # UTM 40S WGS84 : projeté, hors 2975/4471
+    assert any("EPSG:32740" in w and "hors des SCR attendus" in w for w in notes)
 
 
 def test_estimate_from_annotated_points(project):

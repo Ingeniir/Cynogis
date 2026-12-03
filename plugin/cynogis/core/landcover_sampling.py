@@ -28,7 +28,7 @@ DEFAULT_CONFIG_FILE = (Path(__file__).resolve().parents[1] / "config"
                        / "landcover_sampling.json")
 _KEYS = ("target_standard_error_overall", "alternative_standard_error_overall",
          "expected_user_accuracy", "min_per_stratum", "z_95",
-         "reference_excluded_warning_rate", "default_seed")
+         "reference_excluded_warning_rate", "default_seed", "expected_crs")
 
 
 def load_config(path: Path = DEFAULT_CONFIG_FILE) -> dict:
@@ -58,6 +58,8 @@ def sample_size(weights: Mapping[str, float], user_accuracy: Mapping[str, float]
                 target_se: float) -> float:
     """Équation 13, forme approchée (terme en 1/N négligé) : n = (Σ W_i·S_i / S(Ô))²,
     S_i = √(U_i·(1 - U_i)), U_i = précision utilisateur attendue de la strate i."""
+    # U s'applique aussi à la strate « 0 » (jamais juste) : échantillon surdimensionné
+    # par prudence.
     spread = math.fsum(w * math.sqrt(user_accuracy[k] * (1 - user_accuracy[k]))
                        for k, w in weights.items() if w > 0)
     return (spread / target_se) ** 2
@@ -97,6 +99,9 @@ def estimate(counts: Mapping[tuple[str, str], int], weights: Mapping[str, float]
     seul point garde ses proportions mais rend les variances qui la touchent non
     estimables (None).
     """
+    unknown = sorted({i for i, _ in counts} - set(weights))
+    if unknown:
+        raise ValueError(f"Strate(s) des points absente(s) des poids : {', '.join(unknown)}.")
     strata = sorted(k for k, w in weights.items() if w > 0)
     if abs(math.fsum(weights.values()) - 1) > 1e-9:
         raise ValueError("Les poids W_i des strates ne somment pas à 1.")

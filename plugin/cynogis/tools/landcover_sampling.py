@@ -21,6 +21,7 @@ from qgis.core import (
     QgsMemoryProviderUtils,
     QgsPointXY,
     QgsSpatialIndex,
+    QgsVectorLayer,
 )
 
 from .. import __version__
@@ -29,7 +30,7 @@ from ..core import landscape as nomenclature
 from ..core import sampling
 from ..core.dispatcher import ToolResult
 from ..core.errors import ErrorCode, ToolError
-from ..core.jobs import Pacer, Steps
+from ..core.jobs import Pacer, Steps, note
 from ..core.landcover_quality import UNDETERMINED, group_of
 from ..core.registry import Level, tool
 from ..core.schema import Param
@@ -69,12 +70,15 @@ def _config() -> dict:
                         f"Configuration de l'échantillonnage invalide : {exc}") from exc
 
 
-def _polygons(layer_id: str):
+def _polygons(layer_id: str, expected_crs) -> QgsVectorLayer:
     layer = get_vector_layer(layer_id)
     if geometry_kind(layer) != "polygon":
         raise ToolError(ErrorCode.INVALID_PARAMS, f"{layer.name()} n'est pas une couche de "
                         "polygones.")
     require_projected(layer.crs())
+    if layer.crs().authid() not in expected_crs:
+        note(f"{layer.name()} en {layer.crs().authid()}, hors des SCR attendus "
+             f"({', '.join(expected_crs)}) : vérifier le territoire.")
     return layer
 
 
@@ -127,9 +131,9 @@ def plan_landcover_sample(layer_id: str, code_field: str, seed: int | None,
     carte (interprétation à l'aveugle). Strates, poids, graine et version de numpy vont
     dans le manifeste <sortie>.sampling.json, relu par estimate_landcover_accuracy.
     Renvoie aussi, pour information, la taille avec l'erreur type alternative."""
-    layer = _polygons(layer_id)
-    code_field = require_field(layer, code_field)
     config = _config()
+    layer = _polygons(layer_id, config["expected_crs"])
+    code_field = require_field(layer, code_field)
     seed = int(seed if seed is not None else config["default_seed"])
     da = distance_area(layer.crs(), "planar")  # même plan que le tirage
 
@@ -239,7 +243,8 @@ def plan_landcover_sample(layer_id: str, code_field: str, seed: int | None,
         "area_method": method,
         "next_step": f"Faire renseigner « {REFERENCE_FIELD} » (code de la nomenclature, "
                      "« 0 » si indéterminable) sans afficher la carte, puis "
-                     "estimate_landcover_accuracy.",
+                     "estimate_landcover_accuracy. Ne transmettre au photo-interprète ni "
+                     "le fichier .sampling.json ni la carte (interprétation à l'aveugle).",
     })
     return result
 
@@ -272,10 +277,11 @@ def estimate_landcover_accuracy(points_layer_id: str, map_layer_id: str,
                                 reference_field: str) -> Steps:
     """Estimation stratifiée d'Olofsson et al. 2014 à partir des points annotés : surfaces
     ajustées par classe de référence (ha) et précisions globale, utilisateur et producteur,
-    chacune avec erreur type et IC à 95 %. overall_accuracy porte sur toute l'emprise (la
-    strate « 0 » compte comme fausse) ; overall_accuracy_classified sur la surface classée
-    seulement (comparable à evaluate_landcover). Strates et poids relus dans le manifeste
-    du plan. Points non annotés, codés « 0 » ou hors strate : avertis. Ne modifie rien."""
+    chacune avec erreur type et IC à 95 % ; surfaces planes, projetées (SCR de la carte).
+    overall_accuracy porte sur toute l'emprise (la strate « 0 » compte comme fausse) ;
+    overall_accuracy_classified sur la surface classée seulement (comparable à
+    evaluate_landcover). Strates et poids relus dans le manifeste du plan. Points non
+    annotés, codés « 0 » ou hors strate : avertis. Ne modifie rien."""
     points = get_vector_layer(points_layer_id)
     if geometry_kind(points) != "point":
         raise ToolError(ErrorCode.INVALID_PARAMS, f"{points.name()} n'est pas une couche "
@@ -283,7 +289,7 @@ def estimate_landcover_accuracy(points_layer_id: str, map_layer_id: str,
     manifest = _manifest(points)
     reference_field = require_field(points, reference_field)
     point_id = require_field(points, POINT_ID)
-    map_layer = _polygons(map_layer_id)
+    map_layer = _polygons(map_layer_id, manifest["config"].get("expected_crs", []))
     code_field = require_field(map_layer, manifest["map"]["code_field"])
 
     index, codes = QgsSpatialIndex(), {}
