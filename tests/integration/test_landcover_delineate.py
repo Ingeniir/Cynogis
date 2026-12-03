@@ -295,11 +295,21 @@ def test_real_classification_proposee(case):
             "regle", "provenance", "brightness", "exg", "saturation", "texture"} <= set(names)
     classification = report["classification"]
     assert classification["rules"]["name"] == "grands_postes"
+    assert report["scope"] == "classified_delineation"
+    validity = report["validity"]
+    assert classification["status"] == validity["unit_status"]
+    assert validity["parameters"]["pixel_size_m"] == report["pixel_size_m"]
+    assert validity["parameters"]["smoothing_m"] is not None     # lu dans segmentation.json
+    assert validity["in_domain"] == (not validity["gaps"])
+    saved = json.loads((Path(report["output_directory"]) / "delineation.json").read_text(
+        encoding="utf-8"))
+    assert saved["validity"] == validity
     assert len(classification["rules"]["sha256"]) == 64
     for row in rows:
         item = BY_CODE[row["pays_code"]]
         assert row["pays_lib"] == item.label and row["pays_grp"] == GROUPS[item.group]
-        assert row["statut"] == "proposé" and row["pays_detail"] is None
+        expected = "proposé" if row["regle"] is None else report["validity"]["unit_status"]
+        assert row["statut"] == expected and row["pays_detail"] is None
         assert "expérimental" in row["provenance"]
         if row["pays_code"] == "0":
             assert row["score"] is None and row["regle"] is None
@@ -316,6 +326,11 @@ def test_real_regles_personnalisees(case, tmp_path):
     rules.write_text(json.dumps({
         "schema_version": 1, "name": "tout_artificialise", "version": "2", "status": "essai",
         "default_code": "0", "scales": {"brightness": 50},
+        "validity": {"calibration_area": "essai", "pixel_size_m": {"min": 0, "max": 100},
+                     "smoothing_m": {"min": 0, "max": 20},
+                     "color_distance_max": {"min": 0, "max": 442},
+                     "min_mapping_area_m2": {"min": 0, "max": 1e9},
+                     "crs": ["EPSG:2975", "EPSG:4471"]},
         "rules": [{"id": "tout", "code": "1", "all": [{"feature": "brightness", "min": 0}]}],
     }), encoding="utf-8")
     report = _delineate(case, rules_path=rules)
