@@ -8,6 +8,10 @@ une règle marquée « only_without » (ex. ["ndvi_mean"]) n'est évaluée que s
 caractéristiques sont absentes (règles de repli RGB quand la bande PIR manque).
 Aucune règle satisfaite : classe par défaut (« Indéterminé »).
 
+Domaine de validité (« validity ») : paramètres du calage (taille de pixel, lissage,
+fusion, SCR). Hors domaine, les classes restent proposées mais marquées
+« proposé_hors_domaine » (voir check_validity).
+
 Score : marge de la condition la plus juste, rapportée à l'échelle de la caractéristique,
 bornée à [0, 1]. 0 = au ras du seuil, 1 = loin du seuil. Ce n'est PAS une probabilité.
 
@@ -16,7 +20,8 @@ Caractéristiques par unité (voir unit_features) :
     exg          excès de vert normalisé (2G - R - B) / (R + G + B), -1..2
     blue_ratio   B / (R + G + B)
     saturation   (max - min) / max des moyennes RGB, 0..1
-    texture      écart-type des pixels de l'unité, moyen sur R, G, B (0..255)
+    texture      écart-type intra-objet de l'unité sqrt(Σ n_i·s_i² / N), moyen sur
+                 R, G, B (0..255) ; l'écart entre moyennes des objets n'y entre pas
     ndvi_mean    NDVI moyen (valeurs brutes), si la préparation a une bande PIR
     area_m2      surface plane de l'unité
 """
@@ -34,6 +39,12 @@ from .landscape import BY_CODE
 FEATURES = ("brightness", "exg", "blue_ratio", "saturation", "texture", "ndvi_mean",
             "area_m2")
 DEFAULT_RULES_FILE = Path(__file__).resolve().parents[1] / "config" / "obia_rules.json"
+# Paramètres de délimitation bornés par le bloc « validity » des règles.
+VALIDITY_RANGES = ("pixel_size_m", "smoothing_m", "color_distance_max",
+                   "min_mapping_area_m2")
+MAYOTTE_CRS = "EPSG:4471"
+STATUS_IN_DOMAIN = "proposé"
+STATUS_OUT_OF_DOMAIN = "proposé_hors_domaine"
 
 
 @dataclass(frozen=True)
@@ -52,6 +63,13 @@ class Rule:
 
 
 @dataclass(frozen=True)
+class Validity:
+    calibration_area: str
+    ranges: Mapping[str, tuple[float, float]]
+    crs: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Rules:
     name: str
     version: str
@@ -60,6 +78,7 @@ class Rules:
     scales: Mapping[str, float]
     rules: tuple[Rule, ...]
     sha256: str
+    validity: Validity | None = None
 
     def provenance(self) -> str:
         return f"OBIA règles {self.name} v{self.version} ({self.status})"
@@ -77,6 +96,29 @@ def _code(value: object, where: str) -> str:
     if code not in BY_CODE:
         raise ValueError(f"{where} : code {code!r} hors nomenclature.")
     return code
+
+
+def _parse_validity(raw: object) -> Validity:
+    if not isinstance(raw, Mapping):
+        raise ValueError("Règles OBIA : bloc « validity » (domaine du calage) obligatoire.")
+    area = str(raw.get("calibration_area") or "").strip()
+    if not area:
+        raise ValueError("validity.calibration_area obligatoire.")
+    ranges = {}
+    for name in VALIDITY_RANGES:
+        bounds = raw.get(name)
+        if not isinstance(bounds, Mapping):
+            raise ValueError(f"validity.{name} : objet {{min, max}} attendu.")
+        low = _number(bounds.get("min"), f"validity.{name}.min")
+        high = _number(bounds.get("max"), f"validity.{name}.max")
+        if low < 0 or low > high:
+            raise ValueError(f"validity.{name} : 0 <= min <= max attendu.")
+        ranges[name] = (low, high)
+    crs = raw.get("crs")
+    if (not isinstance(crs, list) or not crs
+            or not all(isinstance(c, str) and c.startswith("EPSG:") for c in crs)):
+        raise ValueError("validity.crs : liste non vide de codes « EPSG:… » attendue.")
+    return Validity(area, ranges, tuple(crs))
 
 
 def parse_rules(data: Mapping, sha256: str = "") -> Rules:
@@ -128,7 +170,7 @@ def parse_rules(data: Mapping, sha256: str = "") -> Rules:
             raise ValueError(f"Règles OBIA : « {key} » obligatoire.")
     return Rules(str(data["name"]), str(data["version"]), str(data["status"]),
                  _code(data.get("default_code"), "default_code"), parsed_scales,
-                 tuple(rules), sha256)
+                 tuple(rules), sha256, _parse_validity(data.get("validity")))
 
 
 def load_rules(path: Path | None = None) -> Rules:
@@ -140,6 +182,67 @@ def load_rules(path: Path | None = None) -> Rules:
     except (UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"Règles OBIA illisibles ({path.name}) : {exc}") from exc
     return parse_rules(data, hashlib.sha256(raw).hexdigest())
+
+
+def check_validity(rules: Rules, actual: Mapping[str, object],
+                   ortho_source: str | None = None) -> dict:
+    """Compare les paramètres réels d'une délimitation au domaine de validité des règles.
+
+    actual : valeurs de VALIDITY_RANGES (None = inconnue, donc hors domaine) et « crs »
+    (« EPSG:… » ou None). Retour (sérialisable JSON) : in_domain, status des unités
+    classées, gaps (paramètre, valeur, domaine) et warnings. SCR hors domaine : rappel
+    que les règles viennent d'ailleurs ; Mayotte (EPSG:4471) : rappel du millésime de
+    l'ortho à comparer au cyclone Chido (décembre 2024).
+    """
+    validity = rules.validity
+    if validity is None:
+        raise ValueError("Règles sans domaine de validité.")
+    gaps = []
+    for name, (low, high) in validity.ranges.items():
+        value = actual.get(name)
+        if value is None or not low - 1e-9 <= float(value) <= high + 1e-9:
+            gaps.append({"parameter": name, "value": value,
+                         "expected": {"min": low, "max": high}})
+    crs = actual.get("crs")
+    if crs not in validity.crs:
+        gaps.append({"parameter": "crs", "value": crs, "expected": list(validity.crs)})
+    warnings = []
+    if gaps:
+        detail = " ; ".join(
+            f"{gap['parameter']} = {gap['value']} (domaine {_expected(gap['expected'])})"
+            for gap in gaps)
+        warnings.append(
+            f"Hors du domaine de validité des règles {rules.name} v{rules.version} "
+            f"(calage : {validity.calibration_area}) : {detail}. Classes marquées "
+            f"« {STATUS_OUT_OF_DOMAIN} » : seuils non garantis, à recaler ou à valider "
+            "entièrement.")
+    if crs not in validity.crs:
+        warnings.append(
+            f"Règles calées sur {validity.calibration_area} ({', '.join(validity.crs)}) ; "
+            f"SCR de la grille : {crs or 'inconnu'}. Les seuils de couleur et de texture "
+            "ne sont pas transposables sans recalage local.")
+    if crs == MAYOTTE_CRS:
+        warnings.append(
+            "Mayotte : vérifier le millésime de l'orthophoto"
+            f"{f' ({ortho_source})' if ortho_source else ''} par rapport au cyclone Chido "
+            "(décembre 2024) ; une image antérieure ne représente plus l'occupation du sol "
+            "actuelle (végétation et bâti détruits).")
+    return {
+        "calibration_area": validity.calibration_area,
+        "parameters": {**{name: actual.get(name) for name in VALIDITY_RANGES}, "crs": crs},
+        "in_domain": not gaps,
+        "unit_status": STATUS_OUT_OF_DOMAIN if gaps else STATUS_IN_DOMAIN,
+        "gaps": gaps,
+        "ortho_source": ortho_source,
+        "warnings": warnings,
+    }
+
+
+def _expected(expected) -> str:
+    if isinstance(expected, list):
+        return ", ".join(expected)
+    low, high = expected["min"], expected["max"]
+    return f"{low:g}" if low == high else f"{low:g} à {high:g}"
 
 
 def unit_features(rgb_mean: Sequence[float], rgb_std: Sequence[float],
