@@ -57,7 +57,7 @@ from qgis.core import (
     QgsRasterLayer,
     QgsVectorLayer,
 )
-from qgis.PyQt.QtCore import QCoreApplication, QObject
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QObject
 
 _QGS = QgsApplication.instance()
 if _QGS is None:
@@ -230,6 +230,8 @@ def environment():
                 "verrou OBIA encore détenu alors qu'aucune tâche n'est active ; "
                 f"non restauré, dossier {env.root} conservé")
         QgsProject.instance().removeMapLayers(env.layers)
+        # deleteLater des couches : à traiter avant l'effacement (fichiers encore ouverts).
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.setProperty(GUARD, saved)
         if succeeded:
             shutil.rmtree(env.root)
