@@ -115,11 +115,17 @@ class PreparationConfig:
 
     La politique de validité est obligatoire.
     Cette première version ne permet pas d'ignorer les masques source.
-    max_pixels porte sur la fenêtre du périmètre (aoi_window), pas sur le raster entier.
+    max_pixels porte sur la grille de travail couvrant le périmètre, pas sur le
+    raster entier.
+
+    working_resolution_m :
+        None = résolution native. Sinon taille de pixel de travail en mètres, multiple
+        entier de la résolution native (voir resampling_factor) : moyenne par blocs.
     """
 
     validity_policy: str
     max_pixels: int = 1_000_000
+    working_resolution_m: float | None = None
 
     def __post_init__(self) -> None:
         if self.validity_policy != "respect_source_masks":
@@ -135,8 +141,49 @@ class PreparationConfig:
         ):
             raise ValueError("max_pixels doit être un entier strictement positif.")
 
+        if self.working_resolution_m is not None:
+            _validate_number("working_resolution_m", self.working_resolution_m)
+
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+MAX_RESAMPLING_FACTOR = 20
+
+
+def resampling_factor(working_resolution_m: float | None, native_m: float) -> int:
+    """Facteur entier k entre la résolution de travail et la résolution native.
+
+    None : 1 (pas de rééchantillonnage). Sinon working_resolution_m doit valoir k fois
+    la taille du pixel natif (tolérance relative 1e-6), avec 1 <= k <= 20 : un bloc de
+    k x k pixels natifs devient un pixel de travail, sans décalage de grille.
+    """
+    if working_resolution_m is None:
+        return 1
+    _validate_number("working_resolution_m", working_resolution_m)
+    factor = round(working_resolution_m / native_m)
+    if factor < 1 or not math.isclose(factor * native_m, working_resolution_m,
+                                      rel_tol=1e-6, abs_tol=0):
+        raise ValueError(
+            f"working_resolution_m doit être un multiple entier de la résolution native "
+            f"({native_m:g} m), par exemple {native_m * 2:g} ou {native_m * 4:g} m.")
+    if factor > MAX_RESAMPLING_FACTOR:
+        raise ValueError(f"working_resolution_m : au plus {MAX_RESAMPLING_FACTOR} fois la "
+                         f"résolution native ({native_m * MAX_RESAMPLING_FACTOR:g} m).")
+    return factor
+
+
+def coarse_window(xoff: int, yoff: int, width: int, height: int,
+                  factor: int) -> tuple[int, int, int, int]:
+    """Fenêtre de travail (en pixels de travail) couvrant une fenêtre native.
+
+    Les blocs restent alignés sur l'origine du raster : bloc (i, j) = pixels natifs
+    [i*k, (i+1)*k). Le dernier bloc peut déborder du raster (complété par l'appelant).
+    """
+    col0, row0 = xoff // factor, yoff // factor
+    col1 = -(-(xoff + width) // factor)
+    row1 = -(-(yoff + height) // factor)
+    return col0, row0, col1 - col0, row1 - row0
 
 
 def resolve_output_parent(requested: object, root: Path) -> Path:
