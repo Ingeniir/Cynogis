@@ -223,6 +223,20 @@ def select_runs(
                 refused.append((str(run.path), f"référencé par {child.run_id}"))
 
 
+def children_first(runs: Sequence[OutputRun]) -> list[tuple[OutputRun, list[OutputRun]]]:
+    """Ordre de suppression : (run, runs de la liste qui le citent), enfants d'abord.
+
+    Le pipeline est fixe (préparation -> ... -> délimitation) : un enfant est toujours
+    d'un type plus tardif. Si un enfant n'a pas pu être supprimé, l'appelant garde le
+    parent : jamais de manifeste pointant vers un dossier supprimé.
+    """
+    rank = {kind: i for i, kind in enumerate(MANIFESTS.values())}
+    ordered = sorted(runs, key=lambda run: -rank.get(run.kind, -1))
+    return [(run, [child for child in runs
+                   if _resolved(run.path) in {_resolved(p) for p in child.parents}])
+            for run in ordered]
+
+
 def describe(run: OutputRun, sources: Iterable[tuple[str, Path]]) -> dict:
     """Description d'un run pour l'IA (inventaire)."""
     sources = list(sources)

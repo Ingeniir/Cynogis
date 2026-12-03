@@ -17,6 +17,7 @@ from ..core.dispatcher import ToolResult
 from ..core.errors import ErrorCode, ToolError
 from ..core.landcover_outputs import (
     OutputRun,
+    children_first,
     describe,
     scan_runs,
     select_runs,
@@ -102,9 +103,11 @@ def _retry(operation: Callable[[], object]) -> None:
             time.sleep(_PAUSE_S)
 
 
-def _delete_run(run: OutputRun, deleted: list[str], partial: list[str]) -> None:
+def _delete_run(run: OutputRun, children: list[OutputRun], deleted: list[str],
+                partial: list[str]) -> None:
     """Supprime un run, atomique au mieux.
 
+    0. Un enfant sélectionné mais non supprimé (verrouillé…) garde son parent.
     1. Renommage du dossier (échoue sous Windows si un fichier est ouvert) : en cas
        d'échec, rien n'est supprimé.
     2. Suppression du contenu, manifeste en dernier : un état partiel garde son
@@ -113,6 +116,8 @@ def _delete_run(run: OutputRun, deleted: list[str], partial: list[str]) -> None:
     manifest = run.manifest
     if not manifest:                         # refusé par select_runs : ne doit pas arriver
         raise OSError("run sans manifeste OBIA, rien supprimé")
+    if kept := [child.run_id for child in children if str(child.path) not in deleted]:
+        raise OSError(f"référencé par {', '.join(kept)} (non supprimé), rien supprimé")
     _release_ogr(run.path)
     tomb = run.path.with_name(f"{run.path.name}.purge-{uuid4().hex[:8]}")
     try:
@@ -170,8 +175,8 @@ def purge_landcover_outputs(run_ids: list[str] | None = None,
         deleted: list[str] = []
         partial: list[str] = []
         failures = run_cleanup_steps(
-            (str(run.path), lambda run=run: _delete_run(run, deleted, partial))
-            for run in selected)
+            (str(run.path), lambda run=run, kids=kids: _delete_run(run, kids, deleted, partial))
+            for run, kids in children_first(selected))
     finally:
         release()
     freed = sum(run.size_bytes for run in selected if str(run.path) in deleted)
