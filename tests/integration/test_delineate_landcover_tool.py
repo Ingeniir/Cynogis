@@ -1,21 +1,23 @@
-"""Outil segment_landcover : vrai registre, vrai Dispatcher, vraie tâche, vrai SLIC.
+"""Outil delineate_landcover : vrai registre, vrai Dispatcher, vraies tâches, vrai SLIC.
 
-Nécessite PyQGIS, GDAL, NumPy et scikit-image. Sous pytest sans QGIS, le module est
-ignoré. Le Python de QGIS n'embarquant pas pytest, le fichier s'exécute aussi directement :
+Un seul appel enchaîne segmentation → caractéristiques → délimitation dans le même job,
+puis ajoute la couche des unités au projet. Nécessite PyQGIS, GDAL, NumPy et
+scikit-image. Sous pytest sans QGIS, le module est ignoré. Le Python de QGIS
+n'embarquant pas pytest, le fichier s'exécute aussi directement :
 
     "C:/Program Files/QGIS 4.2.1/bin/python-qgis.bat" \
-        tests/integration/test_segment_landcover_tool.py
+        tests/integration/test_delineate_landcover_tool.py
 
 Processus QGIS de test isolé : petits GeoTIFF synthétiques, préparation réelle dans un
 dossier temporaire. En sortie, même après un échec, les tâches sont arrêtées et leur arrêt
-confirmé AVANT la restauration de la propriété Qt du verrou OBIA et la suppression du
-dossier ; arrêt non confirmé = processus de test interrompu, rien restauré ni supprimé.
+confirmé AVANT la restauration de la propriété Qt du verrou OBIA, le retrait des couches
+ajoutées et la suppression du dossier ; arrêt non confirmé = processus de test interrompu.
 Ni la session QGIS de travail ni l'orthophoto réelle ne sont utilisées.
 
 - test_registry_*, test_policy_*, test_invalid_*, test_params_* : vrai registre et vrai
   Dispatcher, refus avant toute tâche ;
-- test_real_* : vraie LandcoverSegmentationTask, vraie persistance (vrai GDAL, vrai SLIC) ;
-- test_task_* : vraie tâche, persist_segmentation remplacé par un traitement contrôlé ;
+- test_real_* : vraies LandcoverStepTask et vrais moteurs (GDAL, SLIC) ;
+- test_task_* : vraies tâches, un moteur remplacé par un traitement contrôlé ;
 - test_process_* : processus séparés (import du plugin, découverte côté serveur MCP avec
   un client de pont double : ce n'est PAS un parcours MCP stdio/TCP réel).
 """
@@ -65,10 +67,10 @@ from cynogis.core.audit import AuditLog  # noqa: E402
 from cynogis.core.dispatcher import Dispatcher  # noqa: E402
 from cynogis.core.errors import ErrorCode, ToolError  # noqa: E402
 from cynogis.core.jobs import SegmentLandcover  # noqa: E402
-from cynogis.core.landcover import PreparationConfig  # noqa: E402
+from cynogis.core.landcover import DelineationConfig, PreparationConfig  # noqa: E402
 from cynogis.core.policy import PermissionPolicy  # noqa: E402
 from cynogis.core.registry import Level, ToolRegistry  # noqa: E402
-from cynogis.landcover_processing import persist  # noqa: E402
+from cynogis.landcover_processing import persist, persist_features  # noqa: E402
 from cynogis.landcover_processing.prepare import prepare_native_inputs  # noqa: E402
 from cynogis.landcover_processing.segment import SlicConfig  # noqa: E402
 from cynogis.tools import landcover  # noqa: E402
@@ -77,7 +79,7 @@ from cynogis.tools import tasks as tasks_mod  # noqa: E402
 from cynogis.tools.landcover_guard import _PROPERTY_NAME as GUARD  # noqa: E402
 from cynogis.tools.tasks import ProcessingExecutor  # noqa: E402
 
-TOOL = "segment_landcover"
+TOOL = "delineate_landcover"
 REPO = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO / "plugin"
 X0, Y0, PIXEL, SIZE = 341000.0, 7642400.0, 0.5, 40
@@ -120,12 +122,11 @@ class Env:
     """Préparation réelle dans un dossier temporaire + dispatchers suivis."""
 
     def __init__(self):
-        self.root = Path(tempfile.mkdtemp(prefix="cynogis_segment_tool_")).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix="cynogis_delineate_tool_")).resolve()
         # Le projet du processus a pour dossier self.root (setPresetHomePath) :
         # racine OBIA imposée = self.root/mcp_outputs/obia.
         self.obia = self.root / "mcp_outputs" / "obia"
-        self.output = self.obia / "segmentations"
-        self.output.mkdir(parents=True)
+        self.obia.mkdir(parents=True)
         self.executors = []
         self.prep = self._prepare()
 
@@ -165,7 +166,8 @@ class Env:
         return dispatcher, audit
 
     def outputs(self):
-        return sorted(p.name for p in self.output.iterdir())
+        """Dossiers publiés dans la racine OBIA, hors préparation de l'essai."""
+        return sorted(p.name for p in self.obia.iterdir() if p.name != "preparations")
 
     def fingerprints(self):
         return {name: hashlib.sha256((self.prep / name).read_bytes()).hexdigest()
@@ -182,7 +184,7 @@ def abort_test_process(message: str) -> None:
 
 @contextlib.contextmanager
 def environment():
-    """Nettoyage dans l'ordre : arrêt confirmé, puis verrou, puis dossier."""
+    """Nettoyage dans l'ordre : arrêt confirmé, puis verrou, couches, dossier."""
     app = QCoreApplication.instance()
     saved = app.property(GUARD)
     app.setProperty(GUARD, "")
@@ -190,6 +192,7 @@ def environment():
     env = Env()
     project = QgsProject.instance()
     saved_home = project.presetHomePath()
+    layers_before = set(project.mapLayers())
     project.setPresetHomePath(str(env.root))
     succeeded = False
     try:
@@ -211,6 +214,7 @@ def environment():
                 "verrou OBIA encore détenu alors qu'aucune tâche n'est active ; "
                 f"non restauré, dossier {env.root} conservé")
         app.setProperty(GUARD, saved)
+        project.removeMapLayers(list(set(project.mapLayers()) - layers_before))
         if succeeded:
             shutil.rmtree(env.root)
         else:
@@ -224,12 +228,12 @@ def request(method, **params):
 
 
 def params(env, **overrides):
-    values = {"preparation_directory": str(env.prep), "output_parent": str(env.output)}
+    values = {"preparation_directory": str(env.prep)}
     values.update(overrides)
     return values
 
 
-def final_response(dispatcher, job_id, timeout=60.0):
+def final_response(dispatcher, job_id, timeout=90.0):
     box = {}
 
     def done():
@@ -240,16 +244,16 @@ def final_response(dispatcher, job_id, timeout=60.0):
     return box["r"]
 
 
-def quick_engine(captured):
-    """Double de persist : capture la configuration reçue, sans calcul ni fichier."""
+def capturing_engine(captured):
+    """Double de persist_segmentation : capture la configuration puis arrête le job."""
     def engine(*, preparation_directory, output_parent, config, control):
         captured.append(config)
-        return {"status": "complete", "output_directory": str(output_parent), "files": []}
+        raise RuntimeError("arrêt du test après capture de la configuration")
     return engine
 
 
 def controlled_engine(entered, mode):
-    """Double de persist : progression à 10, puis attente pilotée par l'annulation."""
+    """Double de moteur : progression à 10, puis attente pilotée par l'annulation."""
     def engine(*, output_parent, control, **_kwargs):
         control.checkpoint(10)
         entered.set()
@@ -272,7 +276,7 @@ def test_registry_catalog_matches_signature():
         dispatcher, _ = env.dispatcher()
         spec = dispatcher.registry.get(TOOL)
         assert spec is not None and spec.level == Level.CREATE
-        assert spec.handler is landcover.segment_landcover
+        assert spec.handler is landcover.delineate_landcover
         assert inspect.isgeneratorfunction(spec.handler)
         signature = inspect.signature(spec.handler).parameters
         assert list(spec.params) == list(signature)
@@ -284,11 +288,16 @@ def test_registry_catalog_matches_signature():
                 assert not param.required and param.default == default, name
 
         catalog = dispatcher.dispatch(request("list_tools")).data["tools"]
+        names = {e["name"] for e in catalog}
+        # Deux outils OBIA publics : les étapes intermédiaires ne sont plus exposées.
+        assert {"prepare_landcover_inputs", TOOL} <= names
+        assert not names & {"segment_landcover", "extract_landcover_features",
+                            "inspect_landcover_inputs"}
         entry = next(e for e in catalog if e["name"] == TOOL)
         assert entry["level"] == int(Level.CREATE)
         schema = entry["input_schema"]
         properties = schema["properties"]
-        assert schema["required"] == ["preparation_directory"]  # output_parent facultatif
+        assert schema["required"] == ["preparation_directory"]
         assert properties["target_segment_area_m2"]["default"] == 100.0
         assert properties["smoothing_m"] == {
             "type": "number", "description": properties["smoothing_m"]["description"],
@@ -297,6 +306,8 @@ def test_registry_catalog_matches_signature():
         assert properties["max_num_iter"] == {
             "type": "integer", "description": properties["max_num_iter"]["description"],
             "minimum": 1, "maximum": 100, "default": 10}
+        assert properties["color_distance_max"]["default"] == 15.0
+        assert properties["min_mapping_area_m2"]["default"] == 500.0
         for name in ("target_segment_area_m2", "compactness"):
             assert properties[name]["type"] == "number"
             assert "minimum" not in properties[name]          # pas de minimum=0 trompeur
@@ -318,27 +329,30 @@ def test_params_defaults_and_existing_conventions():
     with environment() as env:
         dispatcher, _ = env.dispatcher()
         captured = []
-        with patched(persist, "persist_segmentation", quick_engine(captured)):
+        with patched(persist, "persist_segmentation", capturing_engine(captured)):
             for overrides in ({}, {"target_segment_area_m2": None, "compactness": None,
                                    "max_num_iter": 10.0}):
                 started = dispatcher.dispatch(request(TOOL, **params(env, **overrides)))
                 assert started.job_id, started.error
-                assert final_response(dispatcher, started.job_id).ok
+                final = final_response(dispatcher, started.job_id)
+                assert "capture de la configuration" in final.error["message"]
         # Défauts omis, null = défaut, 10.0 normalisé en entier (conventions existantes).
         assert captured == [SlicConfig(), SlicConfig()]
         assert all(type(c) is SlicConfig and type(c.max_num_iter) is int for c in captured)
         assert captured[0] == SlicConfig(100.0, 10.0, 10, 2.0)
 
 
-def test_real_custom_configuration_in_manifest():
+def test_real_custom_configuration_in_manifests():
     with environment() as env:
         dispatcher, _ = env.dispatcher()
-        custom = {"target_segment_area_m2": 7.0, "compactness": 12.5, "max_num_iter": 8,
-                  "smoothing_m": 1.5}
-        started = dispatcher.dispatch(request(TOOL, **params(env, **custom)))
+        slic = {"target_segment_area_m2": 7.0, "compactness": 12.5, "max_num_iter": 8,
+                "smoothing_m": 1.5}
+        merge = {"color_distance_max": 20.0, "min_mapping_area_m2": 5.0}
+        started = dispatcher.dispatch(request(TOOL, **params(env, **slic, **merge)))
         final = final_response(dispatcher, started.job_id)
         assert final.ok, final.error
-        assert final.data["configuration"] == custom
+        assert final.data["segmentation"]["configuration"] == slic
+        assert final.data["configuration"] == merge
 
 
 # --- 4. Paramètres refusés avant toute tâche -----------------------------------------------
@@ -347,21 +361,14 @@ def test_invalid_parameters_create_nothing():
         dispatcher, _ = env.dispatcher()
         a_file = env.root / "fichier.txt"
         a_file.write_text("x", encoding="utf-8")
-        inside = env.prep / "sous_dossier"
-        inside.mkdir()
         acquired = []
         real_acquire = tasks_mod.acquire_landcover_guard
         cases = {
             "préparation vide": {"preparation_directory": ""},
-            "sortie blanche": {"output_parent": "   "},
             "préparation relative": {"preparation_directory": "preparations"},
-            "sortie relative": {"output_parent": "segmentations"},
             "préparation absente": {"preparation_directory": str(env.root / "absent")},
-            "sortie absente": {"output_parent": str(env.root / "absent")},
             "préparation fichier": {"preparation_directory": str(a_file)},
-            "sortie fichier": {"output_parent": str(a_file)},
-            "sortie = préparation": {"output_parent": str(env.prep)},
-            "sortie dans la préparation": {"output_parent": str(inside)},
+            "racine OBIA dans la préparation": {"preparation_directory": str(env.root)},
             "surface nulle": {"target_segment_area_m2": 0},
             "surface négative": {"target_segment_area_m2": -1.5},
             "compacité nulle": {"compactness": 0.0},
@@ -370,6 +377,9 @@ def test_invalid_parameters_create_nothing():
             "itérations 0": {"max_num_iter": 0},
             "itérations 101": {"max_num_iter": 101},
             "itérations décimales": {"max_num_iter": 10.5},
+            "écart de couleur 500": {"color_distance_max": 500},
+            "surface minimale négative": {"min_mapping_area_m2": -1},
+            "sortie libre refusée": {"output_parent": str(env.root)},
             "paramètre inconnu": {"sigma": 1},
         }
         with patched(tasks_mod, "acquire_landcover_guard",
@@ -380,16 +390,16 @@ def test_invalid_parameters_create_nothing():
                 assert response.error["code"] == "INVALID_PARAMS", (label, response.error)
                 assert response.job_id is None, label
         assert acquired == []                                  # verrou jamais acquis
-        assert env.outputs() == [] and list(inside.iterdir()) == []
+        assert env.outputs() == []
         assert dispatcher.jobs.running is None and guard_free()
 
 
 def test_params_helper_rejects_non_json_values():
     with environment() as env:
-        prep, out = str(env.prep), str(env.output)
+        prep = str(env.prep)
         for bad in (float("nan"), float("inf"), float("-inf"), 10**400, True, "25", None):
-            for position in (2, 3):
-                values = [prep, out, 25.0, 10.0, 10]
+            for position in (1, 2):
+                values = [prep, 25.0, 10.0, 10]
                 values[position] = bad
                 try:
                     landcover._build_segmentation_step(*values)
@@ -399,14 +409,14 @@ def test_params_helper_rejects_non_json_values():
                     raise AssertionError(f"refus attendu : {bad!r} en position {position}")
         for bad in (True, 10.5, 0, 101, None):
             try:
-                landcover._build_segmentation_step(prep, out, 25.0, 10.0, bad)
+                landcover._build_segmentation_step(prep, 25.0, 10.0, bad)
             except ToolError as exc:
                 assert exc.code == ErrorCode.INVALID_PARAMS, bad
             else:
                 raise AssertionError(f"refus attendu : max_num_iter={bad!r}")
         for bad in (None, 3, b"bytes"):
             try:
-                landcover._build_segmentation_step(bad, out, 25.0, 10.0, 10)
+                landcover._build_segmentation_step(bad, 25.0, 10.0, 10)
             except ToolError as exc:
                 assert exc.code == ErrorCode.INVALID_PARAMS, bad
             else:
@@ -415,22 +425,6 @@ def test_params_helper_rejects_non_json_values():
 
 
 # --- 5. Prévalidation : aucune lecture, aucun moteur ---------------------------------------
-def _alias(link: Path, target: Path) -> bool:
-    """Lien symbolique, sinon jonction Windows ; False si le système refuse les deux."""
-    try:
-        os.symlink(target, link, target_is_directory=True)
-        return True
-    except (OSError, NotImplementedError):
-        pass
-    try:
-        import _winapi
-
-        _winapi.CreateJunction(str(target), str(link))
-        return True
-    except (ImportError, OSError):
-        return False
-
-
 def test_params_prevalidation_reads_nothing():
     with environment() as env:
         empty = env.root / "preparation_vide"
@@ -443,34 +437,18 @@ def test_params_prevalidation_reads_nothing():
                 patched(persist, "_load_inputs", forbidden), \
                 patched(persist, "_read_json", forbidden):
             # Dossier vide accepté ici : seule la tâche contrôlera son contenu.
-            step, _ = landcover._build_segmentation_step(
-                str(empty), str(env.output), 25.0, 10.0, 10)
-        assert step.preparation_directory == empty and step.output_parent == env.output
+            step, _ = landcover._build_segmentation_step(str(empty), 25.0, 10.0, 10)
+        assert step.preparation_directory == empty and step.output_parent == env.obia
         assert env.outputs() == [] and guard_free()
 
-        # Liens créés DANS la racine OBIA : seul le contrôle préparation/sortie est en jeu.
-        aliases = {"alias de la préparation": (env.obia / "alias_prep", env.prep),
-                   "alias vers l'intérieur": (env.obia / "alias_dedans", env.prep / "x")}
-        (env.prep / "x").mkdir()
-        tested = []
-        for label, (link, target) in aliases.items():
-            if not _alias(link, target):
-                print(f"alias non testé (système) : {label}")
-                continue
-            tested.append(label)
-            try:
-                landcover._build_segmentation_step(
-                    str(env.prep), str(link), 25.0, 10.0, 10)
-            except ToolError as exc:
-                assert exc.code == ErrorCode.INVALID_PARAMS
-                assert "dossier de préparation" in exc.message, exc.message
-            else:
-                raise AssertionError(f"alias non détecté : {label}")
-        print(f"alias testés : {tested}")
-        for link, _ in aliases.values():
-            if link.exists() or link.is_symlink():
-                os.rmdir(link)                                  # retire le lien seul
-        (env.prep / "x").rmdir()
+        # Racine de sortie OBIA imposée à l'intérieur du dossier « préparation » : refus.
+        try:
+            landcover._build_segmentation_step(str(env.root), 25.0, 10.0, 10)
+        except ToolError as exc:
+            assert exc.code == ErrorCode.INVALID_PARAMS
+            assert "dossier de préparation" in exc.message, exc.message
+        else:
+            raise AssertionError("racine dans la préparation non détectée")
 
 
 # --- 6. Générateur suspendu ----------------------------------------------------------------
@@ -506,42 +484,65 @@ def test_task_suspended_generator_holds_plain_step():
         assert final_response(dispatcher, started.job_id).error["code"] == "CANCELLED"
 
 
-# --- 7 et 8. Bout en bout réel -------------------------------------------------------------
-def test_real_end_to_end_with_audit():
+# --- 7. Bout en bout réel : les trois étapes et la couche ----------------------------------
+def test_real_end_to_end_with_layer_and_audit():
     with environment() as env:
         before = env.fingerprints()
-        layers_before = sorted(QgsProject.instance().mapLayers())
+        project = QgsProject.instance()
+        layers_before = set(project.mapLayers())
         dispatcher, audit = env.dispatcher()
 
-        started = dispatcher.dispatch(request(TOOL, **params(env)))
+        started = dispatcher.dispatch(request(TOOL, **params(env, min_mapping_area_m2=5.0)))
         assert started.ok and started.job_id, started.error
         busy = dispatcher.dispatch(request(TOOL, **params(env)))
         assert busy.error["code"] == "BUSY"
 
         final = final_response(dispatcher, started.job_id)
         assert final.ok, final.error
-        report = final.data
-        directory = Path(report["output_directory"])
-        manifest = json.loads((directory / "segmentation.json").read_text(encoding="utf-8"))
-        assert report == manifest                                # exactement le manifeste
-        assert directory.parent == env.output
-        assert all((directory / name).is_file() for name in report["files"])
-        assert report["diagnostics"]["objects"] >= 1
-        assert report["configuration"] == dataclasses.asdict(SlicConfig())
+        data = final.data
+        directory = Path(data["output_directory"])
+        manifest = json.loads((directory / "delineation.json").read_text(encoding="utf-8"))
+        extra = {"segmentation", "features", "layer", "areas"}
+        assert {k: v for k, v in data.items() if k not in extra} == manifest
+        assert directory.parent == env.obia
+        segmentation = Path(data["segmentation"]["output_directory"])
+        features = Path(data["features"]["output_directory"])
+        assert segmentation.parent == env.obia and features.parent == env.obia
+        assert data["segmentation"]["configuration"] == dataclasses.asdict(SlicConfig())
+        assert data["segmentation"]["diagnostics"]["objects"] >= 1
+        assert data["configuration"] == dataclasses.asdict(DelineationConfig(
+            min_mapping_area_m2=5.0))
+        assert sorted(env.outputs()) == sorted(
+            p.name for p in (segmentation, features, directory))
 
-        assert len(final.warnings) == 4
-        assert any("objets non classés" in w for w in final.warnings)
-        assert any("ne valident pas" in w for w in final.warnings)
-        # Le refus BUSY ci-dessus est audité (comportement existant) : une seule réussite.
+        layer = project.mapLayer(data["layer"]["layer_id"])
+        assert set(project.mapLayers()) - layers_before == {layer.id()}
+        assert layer.featureCount() == data["diagnostics"]["units"] >= 1
+        assert {"unit_id", "area_plan_m2", "red_mean"} <= set(layer.fields().names())
+        assert "ndvi_mean" not in layer.fields().names()          # préparation sans PIR
+        assert data["ndvi"] is None and not any("NDVI" in w for w in final.warnings)
+        areas = data["areas"]
+        # 40 x 40 pixels de 0,5 m : 400 m² ; écart plan/ellipsoïdal < 0,1 % à La Réunion.
+        assert areas["total_plan_m2"] == 400.0
+        assert abs(areas["total_ellipsoidal_m2"] - 400.0) < 0.4
+        assert "ellipso" in areas["total_ellipsoidal_method"]
+        assert "plane" in areas["total_plan_method"]
+        assert any("non classées" in w for w in final.warnings)
+
+        # Le refus BUSY ci-dessus est audité : une seule réussite, avec tous les fichiers.
         entries = [e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
         assert len(entries) == 1
         assert [e["error_code"] for e in audit.recent(10)
                 if e["tool"] == TOOL and not e["ok"]] == ["BUSY"]
-        assert sorted(entries[0]["outputs"]) == sorted(
-            str(directory / name) for name in report["files"])
+        expected = [str(folder / name)
+                    for folder, name_file in ((segmentation, "segmentation.json"),
+                                              (features, "features.json"),
+                                              (directory, "delineation.json"))
+                    for name in json.loads((folder / name_file).read_text(
+                        encoding="utf-8"))["files"]]
+        assert sorted(entries[0]["outputs"]) == sorted(expected)
 
         assert env.fingerprints() == before
-        assert sorted(QgsProject.instance().mapLayers()) == layers_before
         assert guard_free()
 
 
@@ -551,21 +552,19 @@ def test_real_unsaved_project_fallback_warning_reaches_final_response():
         fallback = env.root / "repli"
         QgsProject.instance().setPresetHomePath("")
         with patched(outputs_mod, "FALLBACK_DIR", fallback):
-            started = dispatcher.dispatch(
-                request(TOOL, preparation_directory=str(env.prep)))   # output_parent omis
-        assert started.ok and started.job_id, started.error
-        final = final_response(dispatcher, started.job_id)
+            started = dispatcher.dispatch(request(TOOL, **params(env)))
+            assert started.ok and started.job_id, started.error
+            final = final_response(dispatcher, started.job_id)
         assert final.ok, final.error
         directory = Path(final.data["output_directory"])
         assert directory.parent == (fallback / "obia").resolve()
-        assert len(final.warnings) == 5
         assert final.warnings[0].startswith("Projet sans emplacement local")
         entries = [e for e in audit.recent(10) if e["tool"] == TOOL]
         assert len(entries) == 1 and entries[0]["ok"]
         assert env.outputs() == [] and guard_free()
 
 
-# --- 9. Préparation incomplète ou manifeste invalide : échec dans la tâche ------------------
+# --- 8. Préparation incomplète ou manifeste invalide : échec dans la tâche ------------------
 def test_real_incomplete_or_invalid_preparation_fails_in_task():
     for damage in ("fichier manquant", "manifeste invalide"):
         with environment() as env:
@@ -581,10 +580,9 @@ def test_real_incomplete_or_invalid_preparation_fails_in_task():
             assert dispatcher.jobs.get(started.job_id).status == "failed", damage
             assert env.outputs() == [], damage
             assert spin(lambda: not env.executors[0]._active) and guard_free(), damage
-            print(f"{damage} : {final.error['code']} — {final.error['message'][:80]}")
 
 
-# --- 10. Progression, BUSY et annulation ----------------------------------------------------
+# --- 9. Progression, BUSY et annulation ----------------------------------------------------
 def test_task_progress_busy_then_cancelled():
     entered = threading.Event()
     with environment() as env, patched(persist, "persist_segmentation",
@@ -611,7 +609,24 @@ def test_task_progress_busy_then_cancelled():
         assert env.outputs() == [] and guard_free()
 
 
-# --- 11. Erreur technique et annulation tardive ---------------------------------------------
+def test_task_cancellation_during_features_after_real_segmentation():
+    entered = threading.Event()
+    with environment() as env, patched(persist_features, "persist_object_features",
+                                       controlled_engine(entered, "cancel")):
+        dispatcher, _ = env.dispatcher()
+        started = dispatcher.dispatch(request(TOOL, **params(env)))
+        assert started.job_id and spin(entered.is_set, timeout=60)  # segmentation réelle
+        assert dispatcher.dispatch(request(TOOL, **params(env))).error["code"] == "BUSY"
+        dispatcher.dispatch(request("cancel_job", job_id=started.job_id))
+        final = final_response(dispatcher, started.job_id)
+        assert final.error["code"] == "CANCELLED"
+        assert dispatcher.jobs.get(started.job_id).status == "cancelled"
+        # La segmentation publiée reste sur disque ; aucune couche n'est ajoutée.
+        assert [name[:13] for name in env.outputs()] == ["segmentation_"]
+        assert spin(lambda: not env.executors[0]._active) and guard_free()
+
+
+# --- 10. Erreur technique et annulation tardive ---------------------------------------------
 def test_task_technical_error_and_late_cancellation_are_preserved():
     with environment() as env:
         def failing(**_kwargs):
@@ -633,14 +648,14 @@ def test_task_technical_error_and_late_cancellation_are_preserved():
             final = final_response(dispatcher, started.job_id)
         assert final.error["code"] == "CANCELLED"
         assert final.error["details"] == {
-            "retained_output_directory": str(env.output / "complet"),
+            "retained_output_directory": str(env.obia / "complet"),
             "outputs_loaded": False}
         codes = [e["error_code"] for e in audit.recent(10) if e["tool"] == TOOL]
         assert sorted(codes) == ["CANCELLED", "INTERNAL_ERROR"]  # un audit par job
         assert guard_free()
 
 
-# --- 12. Processus frais : import du plugin et lecture du catalogue -------------------------
+# --- 11. Processus frais : import du plugin et lecture du catalogue -------------------------
 _IMPORT_SCRIPT = r"""
 import sys, tempfile
 from pathlib import Path
@@ -653,7 +668,7 @@ from cynogis.core.registry import ToolRegistry
 registry = ToolRegistry()
 for module in plugin_mod.TOOL_MODULES:
     registry.register_module(module)
-assert "segment_landcover" in [t["name"] for t in registry.listing()]
+assert "delineate_landcover" in [t["name"] for t in registry.listing()]
 engines = ("cynogis.landcover_processing.persist", "cynogis.landcover_processing.segment",
            "skimage", "scipy")
 print("catalogue", [m for m in engines if m in sys.modules])
@@ -662,9 +677,8 @@ import shutil
 from qgis.core import QgsProject
 root = Path(tempfile.mkdtemp()).resolve()
 QgsProject.instance().setPresetHomePath(str(root))  # racine OBIA dans le dossier temporaire
-out = root / "mcp_outputs" / "obia" / "out"
-(root / "prep").mkdir(); out.mkdir(parents=True)
-landcover._build_segmentation_step(str(root / "prep"), str(out), 25.0, 10.0, 10)
+(root / "prep").mkdir()
+landcover._build_segmentation_step(str(root / "prep"), 25.0, 10.0, 10)
 print("appel", [m for m in engines if m in sys.modules])
 shutil.rmtree(root)
 """
@@ -680,7 +694,7 @@ def test_process_plugin_import_loads_no_engine():
     assert "appel ['cynogis.landcover_processing.segment']" in result.stdout
 
 
-# --- 13. Découverte côté serveur MCP (client de pont double) --------------------------------
+# --- 12. Découverte côté serveur MCP (client de pont double) --------------------------------
 _SERVER_SCRIPT = r"""
 import asyncio, json, sys
 from pathlib import Path
@@ -700,7 +714,7 @@ app._client = DoubleBridge()
 app._specs_cache = None
 app.CACHE_FILE = Path(sys.argv[2])  # jamais le cache réel de l'utilisateur
 tools = asyncio.run(app.list_tools())
-tool = next(t for t in tools if t.name == "segment_landcover")
+tool = next(t for t in tools if t.name == "delineate_landcover")
 print(json.dumps({"schema": tool.inputSchema, "read_only": tool.annotations.readOnlyHint,
                   "destructive": tool.annotations.destructiveHint}))
 """

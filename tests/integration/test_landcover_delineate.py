@@ -24,10 +24,8 @@ from test_persist_features import _run as _run_features  # noqa: E402
 
 from cynogis.core.landcover import DelineationConfig  # noqa: E402
 from cynogis.core.landcover_execution import (  # noqa: E402
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 from cynogis.landcover_processing import delineate  # noqa: E402
 
@@ -91,7 +89,7 @@ class Recorder:
 # --- Caractéristiques : contrôle coopératif ------------------------------------------------
 def test_real_caracteristiques_sequence(case):
     recorder = Recorder()
-    _run_features(case, control=recorder.make(FeatureExtractionControl))
+    _run_features(case, control=recorder.make(LandcoverControl))
     assert recorder.received == [float(v) for v in FEATURE_CHECKPOINTS]
 
 
@@ -99,21 +97,21 @@ def test_real_caracteristiques_sequence(case):
 def test_real_caracteristiques_annulation(case, cancel_at):
     out = case["root"] / "annulation"
     out.mkdir()
-    with pytest.raises(FeatureExtractionCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run_features(case, output_parent=out,
-                      control=Recorder(cancel_at).make(FeatureExtractionControl))
+                      control=Recorder(cancel_at).make(LandcoverControl))
     assert list(out.iterdir()) == []
 
 
 def test_caracteristiques_controle_de_type_incorrect(case):
-    with pytest.raises(ValueError, match="FeatureExtractionControl"):
-        _run_features(case, control=DelineationControl())
+    with pytest.raises(ValueError, match="LandcoverControl"):
+        _run_features(case, control=object())
 
 
 # --- Délimitation réelle -------------------------------------------------------------------
 def test_real_delimitation_complete(case):
     recorder = Recorder()
-    report = _delineate(case, control=recorder.make(DelineationControl))
+    report = _delineate(case, control=recorder.make(LandcoverControl))
     run = Path(report["output_directory"])
 
     assert recorder.received == [float(v) for v in DELINEATION_CHECKPOINTS]
@@ -184,8 +182,8 @@ def test_refus_sources_identiques(case):
 # --- Annulation et échecs ------------------------------------------------------------------
 @pytest.mark.parametrize("cancel_at", DELINEATION_CHECKPOINTS)
 def test_real_annulation_a_chaque_checkpoint(case, cancel_at):
-    with pytest.raises(DelineationCancelledError):
-        _delineate(case, control=Recorder(cancel_at).make(DelineationControl))
+    with pytest.raises(LandcoverCancelledError):
+        _delineate(case, control=Recorder(cancel_at).make(LandcoverControl))
     assert list(case["out"].iterdir()) == []
 
 

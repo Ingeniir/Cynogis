@@ -11,10 +11,8 @@ from cynogis.core.jobs import (
 from cynogis.core.landcover import DelineationConfig
 from cynogis.core.landcover_execution import (
     LANDCOVER_CANCELLED,
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 
 ABS = Path(__file__).resolve().parent
@@ -46,8 +44,8 @@ def test_etapes_chemins_absolus():
 
 
 @pytest.mark.parametrize(("control", "error"), [
-    (FeatureExtractionControl, FeatureExtractionCancelledError),
-    (DelineationControl, DelineationCancelledError),
+    (LandcoverControl, LandcoverCancelledError),
+    (LandcoverControl, LandcoverCancelledError),
 ])
 def test_annulation_specifique(control, error):
     received = []
@@ -74,3 +72,14 @@ def test_unit_ndvi_means():
     big, _ = unit_ndvi_means(np.full((1, 1), 200, np.uint8), np.full((1, 1), 250, np.uint8),
                              np.ones((1, 1), np.uint32), 1)
     assert big == [pytest.approx(50 / 450)]
+
+
+def test_doctests_des_caracteristiques_d_objets():
+    """Les exemples de la docstring de object_features.py sont exécutés et justes."""
+    pytest.importorskip("numpy")
+    import doctest
+
+    from cynogis.landcover_processing import object_features
+
+    result = doctest.testmod(object_features)
+    assert result.attempted > 0 and result.failed == 0, result

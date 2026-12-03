@@ -100,32 +100,15 @@ def _read_aoi_geometry(layer, feature_id: int) -> QgsGeometry:
 
     return geometry
 
-@tool(level=Level.READ, params={
-    "raster_layer_id": Param(
-        "string",
-        "Identifiant de l'orthophoto GeoTIFF locale chargée dans QGIS.",
-    ),
-    "aoi_layer_id": Param(
-        "string",
-        "Identifiant de la couche polygonale du périmètre.",
-    ),
-    "aoi_feature_id": Param(
-        "integer",
-        "Identifiant QGIS de l'entité à analyser, pas un attribut métier.",
-    ),
-    "rgb_bands": Param(
-        "array",
-        "Trois indices de bandes dans l'ordre rouge, vert, bleu, à partir de 1.",
-        items="integer",
-    ),
-})
-def inspect_landcover_inputs(
+def _inspect_landcover_inputs(
     raster_layer_id: str,
     aoi_layer_id: str,
     aoi_feature_id: int,
     rgb_bands: list[int],
 ) -> ToolResult:
-    """Inspecte les entrées OBIA sans modifier le projet ni créer de fichiers.
+    """Contrôles préalables de prepare_landcover_inputs, sans lire les pixels.
+
+    Fonction interne (plus un outil MCP) : get_raster_info couvre les métadonnées.
 
     Version initiale : GeoTIFF local et une entité polygonale.
     Vérifie les métadonnées, les bandes, le périmètre et son intersection
@@ -303,7 +286,7 @@ def _build_preparation_step(
     except ValueError as exc:
         raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
 
-    inspection = inspect_landcover_inputs(
+    inspection = _inspect_landcover_inputs(
         raster_layer_id=raster_layer_id,
         aoi_layer_id=aoi_layer_id,
         aoi_feature_id=aoi_feature_id,
@@ -521,7 +504,6 @@ def _segmentation_directory(value: str, name: str) -> Path:
 
 def _build_segmentation_step(
     preparation_directory: str,
-    output_parent: str | None,
     target_segment_area_m2: float,
     compactness: float,
     max_num_iter: int,
@@ -545,15 +527,15 @@ def _build_segmentation_step(
     source = _segmentation_directory(
         preparation_directory, "preparation_directory"
     )
-    parent, warnings = _output_parent(output_parent)
+    # Le parent vient toujours de la racine imposée : pas de paramètre libre ici.
+    parent, warnings = _output_parent(None)
 
-    # Même règle que le moteur, appliquée aux chemins résolus.
-    # Le moteur refait ce contrôle et demeure responsable de la validité
-    # des fichiers. Cette vérification n'est pas un verrou de fichiers.
+    # Même règle que les moteurs, appliquée aux chemins résolus. Les moteurs refont
+    # ce contrôle et demeurent responsables de la validité des fichiers.
     if parent == source or source in parent.parents:
         raise ToolError(
             ErrorCode.INVALID_PARAMS,
-            "Le parent de sortie doit être extérieur au dossier de préparation.",
+            "La racine de sortie OBIA ne doit pas être dans le dossier de préparation.",
         )
 
     step = SegmentLandcover(
@@ -562,148 +544,6 @@ def _build_segmentation_step(
         config=config,
     )
     return step, warnings
-
-
-@tool(level=Level.CREATE, params={
-    "preparation_directory": Param(
-        "string",
-        "Chemin absolu du dossier produit par prepare_landcover_inputs.",
-    ),
-    "output_parent": Param(
-        "string",
-        _OUTPUT_PARENT_HELP + " Toujours extérieur au dossier de préparation.",
-        required=False,
-    ),
-    "target_segment_area_m2": Param(
-        "number",
-        "Surface cible strictement positive en m² ; pas un minimum garanti.",
-        required=False,
-        default=100.0,
-    ),
-    "compactness": Param(
-        "number",
-        "Compacité SLIC finie et strictement positive.",
-        required=False,
-        default=10.0,
-    ),
-    "max_num_iter": Param(
-        "integer",
-        "Nombre maximal d'itérations SLIC, entre 1 et 100.",
-        required=False,
-        default=10,
-        minimum=1,
-        maximum=100,
-    ),
-    "smoothing_m": Param(
-        "number",
-        "Flou gaussien (m) avant segmentation, pour ignorer les textures fines "
-        "(rangs de canne, feuillage) ; 0 à 20, 0 désactive.",
-        required=False,
-        default=2.0,
-        minimum=0,
-        maximum=20,
-    ),
-})
-def segment_landcover(
-    preparation_directory: str,
-    output_parent: str | None = None,
-    target_segment_area_m2: float = 100.0,
-    compactness: float = 10.0,
-    max_num_iter: int = 10,
-    smoothing_m: float = 2.0,
-) -> Steps:
-    """Segmente une préparation OBIA en objets non classés, via un job.
-
-    Produit segments.tif et segmentation.json dans un nouveau dossier,
-    sous <projet>/mcp_outputs/obia/ (repli ~/.cynogis/mcp_outputs/obia/).
-    Limites du moteur : un million de pixels et dix mille graines demandées.
-    Aucun chargement de couche, classement de paysages ou vectorisation.
-    Les contrôles des fichiers et le calcul s'exécutent dans la tâche.
-    Annulation entre phases : un appel SLIC en cours n'est pas interrompu.
-    Les valeurs par défaut sont expérimentales, pas une validation terrain.
-    """
-    step, root_warnings = _build_segmentation_step(
-        preparation_directory=preparation_directory,
-        output_parent=output_parent,
-        target_segment_area_m2=target_segment_area_m2,
-        compactness=compactness,
-        max_num_iter=max_num_iter,
-        smoothing_m=smoothing_m,
-    )
-
-    # Ne pas intercepter ici les erreurs de la tâche : préserver les règles
-    # existantes d'annulation, d'erreur technique et de résultat tardif.
-    report = yield step
-
-    directory = Path(report["output_directory"])
-    return ToolResult(
-        data=report,
-        warnings=[
-            *root_warnings,
-            "Les identifiants sont des objets non classés, pas des classes "
-            "de paysage. Aucune couche n'a été ajoutée au projet.",
-            "La surface cible ne garantit ni le nombre final d'objets "
-            "ni une surface minimale.",
-            "Le masque de la préparation est conservé ; les zones exclues "
-            "ne sont ni complétées ni classées.",
-            "Les diagnostics sont descriptifs : ils ne valident pas "
-            "la qualité géographique des limites.",
-        ],
-        outputs=[str(directory / name) for name in report["files"]],
-    )
-
-
-def _sources(**paths: str) -> tuple[dict[str, Path], Path, list[str]]:
-    """Dossiers sources résolus et parent de sortie, distincts et non imbriqués."""
-    resolved = {name: _segmentation_directory(value, name) for name, value in paths.items()}
-    if len(set(resolved.values())) != len(resolved):
-        raise ToolError(ErrorCode.INVALID_PARAMS, "Les dossiers sources doivent être distincts.")
-    return resolved, *_checked_parent(resolved.values())
-
-
-def _checked_parent(sources) -> tuple[Path, list[str]]:
-    # Le parent vient toujours de la racine imposée : pas de paramètre libre ici.
-    parent, warnings = _output_parent(None)
-    if any(parent == src or src in parent.parents for src in sources):
-        raise ToolError(ErrorCode.INVALID_PARAMS,
-                        "La racine de sortie OBIA ne doit pas être dans un dossier source.")
-    return parent, warnings
-
-
-@tool(level=Level.CREATE, params={
-    "preparation_directory": Param(
-        "string", "Chemin absolu du dossier produit par prepare_landcover_inputs."),
-    "segmentation_directory": Param(
-        "string", "Chemin absolu du dossier produit par segment_landcover."),
-})
-def extract_landcover_features(
-    preparation_directory: str,
-    segmentation_directory: str,
-) -> Steps:
-    """Calcule les caractéristiques des objets segmentés (couleur, emprise, voisinage).
-
-    Produit objects.npy, edges.npy et features.json dans un nouveau dossier, sous
-    <projet>/mcp_outputs/obia/ (repli ~/.cynogis/mcp_outputs/obia/). Les sources
-    sont vérifiées par empreinte : la préparation doit être celle de la segmentation.
-    Exécution par job avec annulation coopérative. Aucune couche ajoutée au projet,
-    aucune classification. Étape préalable à delineate_landcover.
-    """
-    sources, parent, warnings = _sources(
-        preparation_directory=preparation_directory,
-        segmentation_directory=segmentation_directory,
-    )
-    step = ExtractLandcoverFeatures(
-        preparation_directory=sources["preparation_directory"],
-        segmentation_directory=sources["segmentation_directory"],
-        output_parent=parent,
-    )
-    report = yield step
-    directory = Path(report["output_directory"])
-    return ToolResult(
-        data=report,
-        warnings=[*warnings, "Caractéristiques descriptives d'objets non classés."],
-        outputs=[str(directory / name) for name in report["files"]],
-    )
 
 
 def _ellipsoidal_total(layer) -> tuple[float, str]:
@@ -717,10 +557,22 @@ def _ellipsoidal_total(layer) -> tuple[float, str]:
 @tool(level=Level.CREATE, params={
     "preparation_directory": Param(
         "string", "Chemin absolu du dossier produit par prepare_landcover_inputs."),
-    "segmentation_directory": Param(
-        "string", "Chemin absolu du dossier produit par segment_landcover."),
-    "features_directory": Param(
-        "string", "Chemin absolu du dossier produit par extract_landcover_features."),
+    "target_segment_area_m2": Param(
+        "number",
+        "Surface cible des objets SLIC en m², strictement positive ; pas un minimum "
+        "garanti.",
+        required=False, default=100.0),
+    "compactness": Param(
+        "number", "Compacité SLIC finie et strictement positive.",
+        required=False, default=10.0),
+    "max_num_iter": Param(
+        "integer", "Nombre maximal d'itérations SLIC, entre 1 et 100.",
+        required=False, default=10, minimum=1, maximum=100),
+    "smoothing_m": Param(
+        "number",
+        "Flou gaussien (m) avant segmentation, pour ignorer les textures fines "
+        "(rangs de canne, feuillage) ; 0 à 20, 0 désactive.",
+        required=False, default=2.0, minimum=0, maximum=20),
     "color_distance_max": Param(
         "number",
         "Écart de couleur RGB maximal (0 à 442, unités 0..255) pour fusionner deux "
@@ -734,35 +586,53 @@ def _ellipsoidal_total(layer) -> tuple[float, str]:
 })
 def delineate_landcover(
     preparation_directory: str,
-    segmentation_directory: str,
-    features_directory: str,
+    target_segment_area_m2: float = 100.0,
+    compactness: float = 10.0,
+    max_num_iter: int = 10,
+    smoothing_m: float = 2.0,
     color_distance_max: float = 15.0,
     min_mapping_area_m2: float = 500.0,
 ) -> Steps:
-    """Délimite des unités homogènes en fusionnant les objets segmentés, via un job.
+    """Délimite des unités homogènes à partir d'une préparation OBIA, via un job.
 
-    Dernière étape OBIA : produit regions.tif, delineation.gpkg (un polygone par
-    unité) et delineation.json sous <projet>/mcp_outputs/obia/, puis ajoute la
-    couche des unités au groupe « Cynogis ». Les unités sont des zones homogènes en
-    couleur, pas des classes d'occupation du sol. Surfaces : plane projetée 2D par
-    unité (area_plan_m2) et total ellipsoïdal de référence. Si la préparation a une
-    bande PIR (nir_band), champ ndvi_mean : NDVI moyen par unité, relatif (valeurs
-    brutes de l'image, pas des réflectances).
+    Enchaîne, dans le même job, la segmentation SLIC masquée, le calcul des
+    caractéristiques des objets et leur fusion en unités ; chaque étape publie son
+    dossier sous <projet>/mcp_outputs/obia/ (repli ~/.cynogis/mcp_outputs/obia/).
+    Produit regions.tif, delineation.gpkg (un polygone par unité) et delineation.json,
+    puis ajoute la couche des unités au groupe « Cynogis ». Les unités sont des zones
+    homogènes en couleur, pas des classes d'occupation du sol. Surfaces : plane
+    projetée 2D par unité (area_plan_m2) et total ellipsoïdal de référence. Si la
+    préparation a une bande PIR (nir_band), champ ndvi_mean : NDVI moyen par unité,
+    relatif (valeurs brutes de l'image, pas des réflectances). Limites du moteur : un
+    million de pixels et dix mille graines SLIC. Valeurs par défaut expérimentales.
     """
     try:
         config = DelineationConfig(color_distance_max=color_distance_max,
                                    min_mapping_area_m2=min_mapping_area_m2)
     except ValueError as exc:
         raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
-    sources, parent, warnings = _sources(
+    segment_step, warnings = _build_segmentation_step(
         preparation_directory=preparation_directory,
-        segmentation_directory=segmentation_directory,
-        features_directory=features_directory,
+        target_segment_area_m2=target_segment_area_m2,
+        compactness=compactness,
+        max_num_iter=max_num_iter,
+        smoothing_m=smoothing_m,
     )
+    preparation, parent = segment_step.preparation_directory, segment_step.output_parent
+
+    # Erreurs et annulations des tâches non interceptées : règles des jobs inchangées.
+    segmentation = yield segment_step
+    segmentation_dir = Path(segmentation["output_directory"])
+    features = yield ExtractLandcoverFeatures(
+        preparation_directory=preparation,
+        segmentation_directory=segmentation_dir,
+        output_parent=parent,
+    )
+    features_dir = Path(features["output_directory"])
     step = DelineateLandcover(
-        preparation_directory=sources["preparation_directory"],
-        segmentation_directory=sources["segmentation_directory"],
-        features_directory=sources["features_directory"],
+        preparation_directory=preparation,
+        segmentation_directory=segmentation_dir,
+        features_directory=features_dir,
         output_parent=parent,
         config=config,
     )
@@ -794,6 +664,12 @@ def delineate_landcover(
     return ToolResult(
         data={
             **report,
+            "segmentation": {
+                "output_directory": str(segmentation_dir),
+                "configuration": segmentation["configuration"],
+                "diagnostics": segmentation["diagnostics"],
+            },
+            "features": {"output_directory": str(features_dir)},
             "layer": {"layer_id": layer.id(), "name": layer.name(),
                       "feature_count": layer.featureCount()},
             "areas": {
@@ -804,5 +680,8 @@ def delineate_landcover(
             },
         },
         warnings=warnings,
-        outputs=[str(directory / name) for name in report["files"]],
+        outputs=[str(folder / name)
+                 for folder, manifest in ((segmentation_dir, segmentation),
+                                          (features_dir, features), (directory, report))
+                 for name in manifest["files"]],
     )

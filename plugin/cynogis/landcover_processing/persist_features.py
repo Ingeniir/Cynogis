@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ..core.landcover_execution import FeatureExtractionControl
+from ..core.landcover_execution import LandcoverControl, landcover_control
 from .object_features import extract_object_features
 
 
@@ -111,7 +111,7 @@ def _save_table(path: Path, array) -> dict:
 
 def persist_object_features(
     *, preparation_directory: Path, segmentation_directory: Path, output_parent: Path,
-    control: FeatureExtractionControl | None = None,
+    control: LandcoverControl | None = None,
 ) -> dict[str, Any]:
     """Écrit objects.npy, edges.npy et features.json dans un nouveau features_*.
 
@@ -120,13 +120,10 @@ def persist_object_features(
     même grille mais produite par une autre exécution n'est pas interchangeable.
     Aucun parcours de chemin ni nom de fichier n'est dicté par les manifestes.
     control : progression par phases et annulation coopérative aux checkpoints
-    (FeatureExtractionCancelledError) ; un calcul en cours n'est pas interrompu.
+    (LandcoverCancelledError) ; un calcul en cours n'est pas interrompu.
     Aucun callback après la publication de features.json.
     """
-    if control is None:
-        control = FeatureExtractionControl()
-    if not isinstance(control, FeatureExtractionControl):
-        raise ValueError("control doit être un FeatureExtractionControl.")
+    control = landcover_control(control, "Extraction des caractéristiques OBIA")
     control.checkpoint(0)
     import numpy as np
     from osgeo import gdal

@@ -1,4 +1,4 @@
-"""Segmentation OBIA raccordée aux jobs : vraie LandcoverSegmentationTask dans QGIS.
+"""Segmentation OBIA raccordée aux jobs : vraie LandcoverStepTask dans QGIS.
 
 Nécessite PyQGIS, GDAL, NumPy et scikit-image. Sous pytest sans QGIS, le module est
 ignoré. Le Python de QGIS n'embarquant pas pytest, le fichier s'exécute aussi directement :
@@ -62,15 +62,14 @@ from cynogis.core.dispatcher import Dispatcher, ToolResult  # noqa: E402
 from cynogis.core.errors import ErrorCode, ToolError  # noqa: E402
 from cynogis.core.jobs import JobManager, PrepareLandcover, SegmentLandcover  # noqa: E402
 from cynogis.core.landcover import PreparationConfig  # noqa: E402
-from cynogis.core.landcover_execution import SegmentationCancelledError  # noqa: E402
+from cynogis.core.landcover_execution import LandcoverCancelledError  # noqa: E402
 from cynogis.core.registry import Level, ToolRegistry, tool  # noqa: E402
 from cynogis.landcover_processing import persist  # noqa: E402
 from cynogis.landcover_processing import prepare as preparation  # noqa: E402
 from cynogis.landcover_processing.segment import SlicConfig  # noqa: E402
 from cynogis.tools import tasks as tasks_mod  # noqa: E402
 from cynogis.tools.landcover_guard import _PROPERTY_NAME as GUARD  # noqa: E402
-from cynogis.tools.landcover_segmentation_tasks import LandcoverSegmentationTask  # noqa: E402
-from cynogis.tools.landcover_tasks import LandcoverPreparationTask  # noqa: E402
+from cynogis.tools.landcover_step_tasks import LandcoverStepTask  # noqa: E402
 from cynogis.tools.tasks import ProcessingExecutor  # noqa: E402
 
 PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugin"
@@ -117,7 +116,7 @@ def _abort(message: str) -> None:
 
 def stop_tasks(executor, timeout=30.0) -> bool:
     for task in list(executor._active):
-        if isinstance(task, (LandcoverPreparationTask, LandcoverSegmentationTask)):
+        if isinstance(task, LandcoverStepTask):
             task.cancel()
     return spin(lambda: not executor._active, timeout)
 
@@ -233,7 +232,7 @@ def start_job(sample, executor=None):
     gen = generator()
     job = manager.start("segmentation_test", gen, next(gen),
                         lambda r, e: finished.append((r, e, threading.current_thread())))
-    assert isinstance(job.handle, LandcoverSegmentationTask)
+    assert isinstance(job.handle, LandcoverStepTask)
     return executor, manager, job, published, finished
 
 
@@ -244,7 +243,7 @@ def controlled_until_cancelled(entered):
         entered.set()
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not STOP.is_set():
-            control.check_cancelled()  # lève SegmentationCancelledError
+            control.check_cancelled()  # lève LandcoverCancelledError
             time.sleep(0.01)
         raise RuntimeError("annulation jamais reçue (test)")
     return controlled
@@ -339,7 +338,7 @@ def test_task_cancel_while_queued():
 
         assert job.status == "cancelled" and published == []
         assert len(deliveries) == 1 and len(finished) == 1
-        assert isinstance(deliveries[0], SegmentationCancelledError)
+        assert isinstance(deliveries[0], LandcoverCancelledError)
     finally:
         blocker_release.set()
         spin(lambda: blocker.status() in (QgsTask.TaskStatus.Complete,
@@ -509,7 +508,7 @@ def test_double_constructor_and_registration_refusals_release_guard():
     def broken(*_args, **_kwargs):
         raise RuntimeError("constructeur refusé (double)")
 
-    with isolated(), patched(tasks_mod, "LandcoverSegmentationTask", broken):
+    with isolated(), patched(tasks_mod, "LandcoverStepTask", broken):
         executor = new_executor()
         try:
             executor.start(step, lambda _v, _e: None)
@@ -646,7 +645,7 @@ import cynogis.tools.tasks  # noqa: F401
 loaded = [name for name in ("cynogis.landcover_processing.persist",
                             "cynogis.landcover_processing.segment", "skimage")
           if name in sys.modules]
-print("raccordement", "cynogis.tools.landcover_segmentation_tasks" in sys.modules)
+print("raccordement", "cynogis.tools.landcover_step_tasks" in sys.modules)
 print("chargés", loaded)
 """
 

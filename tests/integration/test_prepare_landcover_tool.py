@@ -15,7 +15,7 @@ réelle ne sont utilisées.
 
 - test_registry_* : registre construit comme le plugin (TOOL_MODULES) ;
 - test_policy_*, test_invalid_* : vrai Dispatcher, rejet avant toute tâche ;
-- test_real_task_* : vrai ProcessingExecutor et vraie LandcoverPreparationTask ;
+- test_real_task_* : vrai ProcessingExecutor et vraie LandcoverStepTask ;
   test_real_task_cancel_* remplace prepare_native_inputs par un traitement contrôlé.
 
 CYNOGIS_CATALOG_DUMP=<fichier> : écrit l'entrée list_tools de l'outil (contrôle de
@@ -454,7 +454,7 @@ def test_root_creation_failure_is_refused():
 def test_layer_id_and_feature_id_are_not_confused():
     # Régression : la couche du périmètre doit être cherchée par aoi_layer_id, jamais
     # par aoi_feature_id (sinon TypeError -> INTERNAL_ERROR pour tout appel valide).
-    # Les identifiants invalides sont refusés plus tôt par inspect_landcover_inputs :
+    # Les identifiants invalides sont refusés plus tôt par _inspect_landcover_inputs :
     # seul un appel valide atteint la recherche de couche du helper.
     with environment() as env:
         raster, _ = env.raster()

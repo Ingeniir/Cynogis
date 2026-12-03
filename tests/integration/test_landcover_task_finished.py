@@ -1,4 +1,4 @@
-"""LandcoverPreparationTask.finished() lorsque forget() échoue.
+"""LandcoverStepTask.finished() lorsque forget() échoue.
 
 Nécessite PyQGIS. Sous pytest sans QGIS, le module est ignoré. Le Python de QGIS
 n'embarquant pas pytest, le fichier s'exécute aussi directement :
@@ -6,7 +6,7 @@ n'embarquant pas pytest, le fichier s'exécute aussi directement :
     "C:/Program Files/QGIS 4.2.1/bin/python-qgis.bat" \
         tests/integration/test_landcover_task_finished.py
 
-- test_double_* : vraie classe LandcoverPreparationTask, jamais enregistrée dans
+- test_double_* : vraie classe LandcoverStepTask, jamais enregistrée dans
   QgsTaskManager ; finished() appelé directement ; forget/done/isCanceled en doubles ;
 - test_jobmanager_double_* : vrai JobManager, exécuteur double qui renvoie la tâche ;
 - test_real_task_* : vraie tâche dans QgsTaskManager, vrai ProcessingExecutor,
@@ -47,11 +47,11 @@ if _QGS is None:
 from cynogis.core.errors import ErrorCode, ToolError  # noqa: E402
 from cynogis.core.jobs import JobManager, PrepareLandcover  # noqa: E402
 from cynogis.core.landcover import PreparationConfig  # noqa: E402
-from cynogis.core.landcover_execution import PreparationCancelledError  # noqa: E402
+from cynogis.core.landcover_execution import LandcoverCancelledError  # noqa: E402
 from cynogis.landcover_processing import prepare as preparation  # noqa: E402
 from cynogis.tools import landcover_guard as guard_mod  # noqa: E402
 from cynogis.tools import tasks as tasks_mod  # noqa: E402
-from cynogis.tools.landcover_tasks import LandcoverPreparationTask  # noqa: E402
+from cynogis.tools.landcover_step_tasks import LandcoverStepTask  # noqa: E402
 
 GUARD = guard_mod._PROPERTY_NAME
 
@@ -98,7 +98,7 @@ class Recorder:
 
 
 def make_task(recorder, *, result=None, error=None, cancelled=False):
-    task = LandcoverPreparationTask(step(), recorder.done, recorder.forget)
+    task = LandcoverStepTask(step(), recorder.done, recorder.forget)
     task.result, task.error = result, error
     task.isCanceled = lambda: cancelled                    # double : pas de tâche lancée
     return task
@@ -117,7 +117,7 @@ def test_double_forget_ok_paths_unchanged():
     task = make_task(rec, result=report, cancelled=True)
     task.finished(True)
     (value, error), = rec.delivered
-    assert value is report and type(error) is PreparationCancelledError
+    assert value is report and type(error) is LandcoverCancelledError
 
     original = OSError("disque plein")
     rec = Recorder()
@@ -147,9 +147,9 @@ def test_double_forget_failure_after_success():
     assert error.__cause__ is cleanup
 
 
-# --- 3. forget() lève après PreparationCancelledError ----------------------------------------
+# --- 3. forget() lève après LandcoverCancelledError ----------------------------------------
 def test_double_forget_failure_after_cancellation_error():
-    cancelled = PreparationCancelledError("Préparation OBIA annulée.")
+    cancelled = LandcoverCancelledError("Préparation OBIA annulée.")
     cleanup = ValueError("libération impossible")
     rec = Recorder(cleanup)
     task = make_task(rec, error=cancelled, cancelled=True)
@@ -158,13 +158,13 @@ def test_double_forget_failure_after_cancellation_error():
     (value, error), = rec.delivered
     assert value is None
     assert type(error) is RuntimeError                      # pas une annulation propre
-    assert not isinstance(error, PreparationCancelledError)
+    assert not isinstance(error, LandcoverCancelledError)
     assert error.__cause__ is cancelled                     # erreur initiale accessible
     assert "libération impossible" in str(error)
 
 
 def test_double_forget_failure_with_cancel_flag_only():
-    # Annulation signalée par isCanceled() seul : aucune PreparationCancelledError
+    # Annulation signalée par isCanceled() seul : aucune LandcoverCancelledError
     # n'existe encore, la cause est donc l'erreur de forget().
     cleanup = ValueError("libération impossible")
     rec = Recorder(cleanup)
@@ -213,7 +213,7 @@ class TaskExecutor:
         def forget(_task):
             raise self.forget_error
 
-        task = LandcoverPreparationTask(step, done, forget)
+        task = LandcoverStepTask(step, done, forget)
         self.tasks.append(task)
         return task
 
@@ -250,7 +250,7 @@ def test_jobmanager_double_finalization_error_fails_job():
         if scenario == "cancel_requested":
             manager.cancel(job, "Annulation demandée.")
             assert job.status == "running"
-            task.result, task.error = None, PreparationCancelledError("annulée")
+            task.result, task.error = None, LandcoverCancelledError("annulée")
         elif scenario == "detached":
             manager.detach_finishers()
 
@@ -295,7 +295,7 @@ def test_real_task_release_failure_keeps_guard_busy():
                 manager = JobManager(executor)
                 published = []
                 job = _obia_job(manager, published)
-                assert isinstance(job.handle, LandcoverPreparationTask)
+                assert isinstance(job.handle, LandcoverStepTask)
                 assert spin(lambda: job.status != "running"), "tâche non terminée"
 
             assert job.status == "failed" and manager.running is None

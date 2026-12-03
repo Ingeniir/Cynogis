@@ -1,8 +1,9 @@
-"""Caractéristiques et délimitation OBIA exécutées dans une tâche QGIS.
+"""Étapes OBIA exécutées dans une tâche QGIS : une seule classe pour les quatre étapes.
 
-Mêmes règles de terminaison que LandcoverSegmentationTask : une seule remise au job,
-erreur technique prioritaire sur l'annulation, résultat complet conservé après une
-annulation tardive.
+Règles de terminaison : une seule remise au job, erreur technique prioritaire sur
+l'annulation, résultat complet conservé après une annulation tardive.
+Moteurs (GDAL, NumPy, scikit-image) importés dans le worker seulement : démarrer le
+plugin ne les charge pas.
 """
 
 from __future__ import annotations
@@ -12,13 +13,41 @@ from typing import Any
 
 from qgis.core import QgsTask
 
-from ..core.jobs import DelineateLandcover, Done, ExtractLandcoverFeatures
-from ..core.landcover_execution import (
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
+from ..core.jobs import (
+    DelineateLandcover,
+    Done,
+    ExtractLandcoverFeatures,
+    LandcoverStep,
+    PrepareLandcover,
+    SegmentLandcover,
 )
+from ..core.landcover_execution import LandcoverCancelledError, LandcoverControl
+
+
+def _run_preparation(step: PrepareLandcover, control) -> dict[str, Any]:
+    from ..landcover_processing.prepare import prepare_native_inputs
+
+    return prepare_native_inputs(
+        raster_path=step.raster_path,
+        aoi_wkb=step.aoi_wkb,
+        aoi_crs_wkt=step.aoi_crs_wkt,
+        rgb_bands=list(step.rgb_bands),
+        nir_band=step.nir_band,
+        output_parent=step.output_parent,
+        config=step.config,
+        control=control,
+    )
+
+
+def _run_segmentation(step: SegmentLandcover, control) -> dict[str, Any]:
+    from ..landcover_processing.persist import persist_segmentation
+
+    return persist_segmentation(
+        preparation_directory=step.preparation_directory,
+        output_parent=step.output_parent,
+        config=step.config,
+        control=control,
+    )
 
 
 def _run_features(step: ExtractLandcoverFeatures, control) -> dict[str, Any]:
@@ -45,11 +74,12 @@ def _run_delineation(step: DelineateLandcover, control) -> dict[str, Any]:
     )
 
 
-# Type d'étape → (contrôle, annulation, exécution). Moteurs importés dans le worker.
-_KINDS = {
-    ExtractLandcoverFeatures: (
-        FeatureExtractionControl, FeatureExtractionCancelledError, _run_features),
-    DelineateLandcover: (DelineationControl, DelineationCancelledError, _run_delineation),
+# Type d'étape → exécution du moteur.
+_KINDS: dict[type, Callable[[Any, LandcoverControl], dict[str, Any]]] = {
+    PrepareLandcover: _run_preparation,
+    SegmentLandcover: _run_segmentation,
+    ExtractLandcoverFeatures: _run_features,
+    DelineateLandcover: _run_delineation,
 }
 
 
@@ -58,26 +88,26 @@ class LandcoverStepTask(QgsTask):
 
     def __init__(
         self,
-        step: ExtractLandcoverFeatures | DelineateLandcover,
+        step: LandcoverStep,
         done: Done,
         forget: Callable[[Any], None],
     ) -> None:
-        kind = _KINDS.get(type(step))
-        if kind is None:
+        run = _KINDS.get(type(step))
+        if run is None:
             raise TypeError(f"Étape OBIA non prise en charge : {type(step).__name__}.")
         super().__init__(f"Cynogis : {step.label}", QgsTask.Flag.CanCancel)
         self.step = step
         self.done = done
         self.forget = forget
-        self._control_type, self._cancelled_type, self._run = kind
+        self._run = run
         self.result: dict[str, Any] | None = None
         self.error: Exception | None = None
         self._delivered = False
 
     def run(self) -> bool:
         try:
-            control = self._control_type(
-                on_progress=self.setProgress, is_cancelled=self.isCanceled)
+            control = LandcoverControl(on_progress=self.setProgress,
+                                       is_cancelled=self.isCanceled, label=self.step.label)
             control.check_cancelled()
             self.result = self._run(self.step, control)
         except Exception as error:
@@ -93,6 +123,7 @@ class LandcoverStepTask(QgsTask):
         try:
             self.forget(self)
         except Exception as cleanup_error:
+            # Retrait du suivi ou libération du verrou OBIA impossible.
             original = self.error
             message = (
                 f"Finalisation impossible ({self.step.label}) : "
@@ -109,9 +140,10 @@ class LandcoverStepTask(QgsTask):
         if self.error is not None:
             self.done(None, self.error)
         elif self.isCanceled():
-            # Conserver un éventuel manifeste complet après annulation tardive.
+            # Tâche annulée avant run(), ou juste après un résultat complet : celui-ci
+            # est conservé (annulation tardive).
             self.done(self.result,
-                      self._cancelled_type(f"{self.step.label} annulée depuis QGIS."))
+                      LandcoverCancelledError(f"{self.step.label} annulée depuis QGIS."))
         elif not success or self.result is None:
             self.done(None, RuntimeError(
                 f"{self.step.label} : tâche terminée sans résultat ni erreur explicite."))
