@@ -38,3 +38,12 @@ def test_cas_limites():
     missed = confusion_metrics({("1", "1"): 10, ("1", "5"): 10})
     assert missed["per_class"]["5"]["precision"] is None
     assert missed["per_class"]["5"]["recall"] == 0.0
+
+
+def test_reference_indeterminee_exclue_symetriquement():
+    # 1 ha proposé 1 / référence 1, 1 ha proposé 1 / référence « 0 » : le contrôle ne
+    # tranche pas sur le second, qui n'est ni accord ni erreur.
+    metrics = confusion_metrics({("1", "1"): 10_000, ("1", "0"): 10_000})
+    assert metrics["overall_agreement"] == 1.0
+    assert metrics["reference_undetermined_m2"] == 10_000
+    assert metrics["compared_m2"] == 20_000 and "0" not in metrics["per_class"]
