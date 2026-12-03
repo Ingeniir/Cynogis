@@ -52,7 +52,7 @@ else:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from qgis.core import QgsApplication, QgsProject, QgsRasterLayer
-from qgis.PyQt.QtCore import QCoreApplication, QObject
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QObject
 
 _QGS = QgsApplication.instance()
 if _QGS is None:
@@ -234,6 +234,9 @@ def _remove_tree(root: Path, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while True:
         QCoreApplication.processEvents()
+        # Couches retirées : deleteLater, que processEvents() ne traite pas hors boucle
+        # d'événements ; sans cela, leur GeoPackage reste ouvert et le dossier subsiste.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         gc.collect()
         try:
             shutil.rmtree(root)
