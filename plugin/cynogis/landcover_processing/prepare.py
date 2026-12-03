@@ -89,8 +89,9 @@ def _read_source(
     )
 
     with _dataset(opened) as source:
-        if source.RasterCount != 3:
-            raise ValueError("Cette version exige exactement trois bandes.")
+        # 3 bandes (RGB) ou plus (ex. RGB + PIR) : seules rgb_bands sont lues.
+        if source.RasterCount < 3:
+            raise ValueError("Cette version exige au moins trois bandes.")
 
         selected = validate_rgb_bands(bands, source.RasterCount)
         width, height = source.RasterXSize, source.RasterYSize

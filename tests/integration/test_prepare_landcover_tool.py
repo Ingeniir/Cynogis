@@ -114,14 +114,15 @@ def patched(obj, name, value):
         setattr(obj, name, old)
 
 
-def make_geotiff(path: Path, width=4, height=4, epsg=2975) -> Path:
+def make_geotiff(path: Path, width=4, height=4, epsg=2975, bands=3) -> Path:
     reference = osr.SpatialReference()
     assert reference.ImportFromEPSG(epsg) == 0
-    dataset = gdal.GetDriverByName("GTiff").Create(str(path), width, height, 3, gdal.GDT_Byte)
+    dataset = gdal.GetDriverByName("GTiff").Create(
+        str(path), width, height, bands, gdal.GDT_Byte)
     try:
         dataset.SetGeoTransform(GRID)
         dataset.SetProjection(reference.ExportToWkt())
-        for index, value in enumerate((10, 20, 30)):
+        for index, value in enumerate((10, 20, 30, 200)[:bands]):
             values = np.full((height, width), value, np.uint8)
             values[1, 1] = 255                              # pixel NoData dans le périmètre
             band = dataset.GetRasterBand(index + 1)
@@ -499,6 +500,29 @@ def test_invalid_aoi_window_pixel_limit():
         assert response.error["code"] == "INVALID_PARAMS", response.error
         assert "1 000 000" in response.error["message"]
         assert "1001 x 1000" in response.error["message"]
+        assert env.outputs() == []
+
+
+def test_real_task_four_band_orthophoto_is_accepted():
+    with environment() as env:
+        raster, _ = env.raster(name="rgbi", bands=4)          # RGB + PIR
+        aoi, fid = env.aoi()
+        dispatcher, _ = env.dispatcher()
+        started = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        assert [b["band"] for b in final.data["source"]["bands"]] == [1, 2, 3]
+        assert any("Bandes [4] non utilisées" in w for w in final.warnings), final.warnings
+
+
+def test_invalid_two_band_raster():
+    with environment() as env:
+        raster, _ = env.raster(name="deux", bands=2)
+        aoi, fid = env.aoi()
+        dispatcher, _ = env.dispatcher()
+        response = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert response.error["code"] == "INVALID_PARAMS", response.error
         assert env.outputs() == []
 
 
