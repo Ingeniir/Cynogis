@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.landcover import DelineationConfig
-from ..core.landcover_classify import classify, load_rules, unit_features
+from ..core.landcover_classify import check_validity, classify, load_rules, unit_features
 from ..core.landcover_execution import LandcoverControl, landcover_control
 from ..core.landcover_simplify import node_grid_rings
 from ..core.landscape import BY_CODE, GROUPS
@@ -48,6 +48,18 @@ def _snapshot(prep: Path, seg: Path, feat: Path) -> dict:
         "sources": _source_snapshot(prep, seg),
         "features": {name: io._sha256(feat / name) for name in _FEATURE_FILES},
     }
+
+
+def _authority(crs_wkt: str) -> str | None:
+    """Code « EPSG:… » d'un SCR WKT, ou None s'il n'est pas identifiable."""
+    from osgeo import osr
+
+    reference = osr.SpatialReference()
+    if reference.ImportFromWkt(crs_wkt) != 0:
+        return None
+    reference.AutoIdentifyEPSG()
+    name, code = reference.GetAuthorityName(None), reference.GetAuthorityCode(None)
+    return f"{name}:{code}" if name == "EPSG" and code else None
 
 
 def _load_features(feat: Path, before: dict):
@@ -185,7 +197,9 @@ def persist_delineation(
 
     Chaque unité reçoit une classe proposée (grand poste de la nomenclature ou
     « Indéterminé ») par les règles déterministes de rules_path (par défaut
-    config/obia_rules.json), avec score, statut « proposé » et provenance.
+    config/obia_rules.json), avec score, statut et provenance. Statut « proposé » ;
+    « proposé_hors_domaine » pour les unités classées si les paramètres réels (pixel,
+    lissage, fusion, SCR) sortent du domaine de validité des règles (report["validity"]).
     """
     control = landcover_control(control, "Délimitation OBIA")
     control.checkpoint(0)
@@ -224,6 +238,16 @@ def persist_delineation(
     ids = objects["segment_id"]
     if not np.array_equal(np.unique(labels[mask]), ids):
         raise ValueError("Les objets des caractéristiques ne correspondent pas aux labels.")
+    # Domaine de validité des règles : paramètres réels de toute la chaîne.
+    preparation_meta = io._read_json(prep / "preparation.json")
+    segmentation_meta = io._read_json(seg / "segmentation.json")
+    validity = check_validity(rules, {
+        "pixel_size_m": resolution,
+        "smoothing_m": (segmentation_meta.get("configuration") or {}).get("smoothing_m"),
+        "color_distance_max": float(config.color_distance_max),
+        "min_mapping_area_m2": float(config.min_mapping_area_m2),
+        "crs": _authority(grid["crs_wkt"]),
+    }, ortho_source=(preparation_meta.get("source") or {}).get("path"))
     control.checkpoint(30)
 
     pixel_area = resolution * resolution
@@ -247,10 +271,10 @@ def persist_delineation(
                     minlength=units + 1)[1:] / counts[1:]
         for c in range(3)
     ], axis=1)
-    # Écart-type de population de l'unité à partir de ceux de ses objets :
-    # Var = somme n_i (s_i² + (m_i - m)²) / N par bande (s : écart-type, m : moyenne).
-    spread = (objects["rgb_std"] ** 2
-              + (objects["rgb_mean"] - means[unit_of_object - 1]) ** 2) * weights[:, None]
+    # Texture : écart-type intra-objet de l'unité, Var = somme n_i s_i² / N par bande
+    # (s : écart-type de l'objet). L'écart entre moyennes des objets (m_i - m)² est
+    # exclu : il mesurerait la mosaïque d'objets, pas la texture fine (règles v3).
+    spread = objects["rgb_std"] ** 2 * weights[:, None]
     stds = np.sqrt(np.stack([
         np.bincount(unit_of_object, weights=spread[:, c], minlength=units + 1)[1:]
         for c in range(3)], axis=1) / counts[1:, None])
@@ -303,7 +327,9 @@ def persist_delineation(
             **{name: round(features[name], 4)
                for name in ("brightness", "exg", "saturation", "texture")},
             "pays_code": code, "pays_lib": item.label, "pays_grp": GROUPS[item.group],
-            "pays_detail": None, "score": score, "statut": "proposé", "regle": rule_id,
+            "pays_detail": None, "score": score,
+            "statut": "proposé" if rule_id is None else validity["unit_status"],
+            "regle": rule_id,
             "provenance": rules.provenance(),
         }
     classification = {
@@ -311,7 +337,7 @@ def persist_delineation(
         "rules": {"name": rules.name, "version": rules.version, "status": rules.status,
                   "file": str(rules_path) if rules_path else "config/obia_rules.json",
                   "sha256": rules.sha256},
-        "status": "proposé",
+        "status": validity["unit_status"],
         "score": "marge au seuil le plus juste, rapportée à l'échelle (0..1) ; "
                  "pas une probabilité",
         "by_code": {code: {"units": n, "area_plan_m2": area, "label": BY_CODE[code].label}
@@ -338,7 +364,7 @@ def persist_delineation(
         control.checkpoint(90)
 
         report = {
-            "schema_version": 1, "scope": "unclassified_delineation", "status": "complete",
+            "schema_version": 1, "scope": "classified_delineation", "status": "complete",
             "run_id": run.name, "output_directory": str(run),
             "inputs_sha256": before,
             # Dossiers d'entrée : chaîne de dépendances lue par la purge des sorties.
@@ -357,6 +383,7 @@ def persist_delineation(
                                  "max": float(areas.max())},
             },
             "ndvi": ndvi_report,
+            "validity": validity,
             "classification": classification,
             "area_method": "plane, surface projetée 2D dans le SCR de la grille "
                            "(pixels fois surface d'un pixel)",

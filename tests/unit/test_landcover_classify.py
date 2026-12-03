@@ -7,6 +7,7 @@ import pytest
 from cynogis.core.landcover_classify import (
     DEFAULT_RULES_FILE,
     FEATURES,
+    check_validity,
     classify,
     load_rules,
     parse_rules,
@@ -17,6 +18,12 @@ from cynogis.core.landscape import BY_CODE, GROUPS
 BASE = {
     "schema_version": 1, "name": "essai", "version": "1", "status": "test",
     "default_code": "0",
+    "validity": {
+        "calibration_area": "Saint-Pierre, La Réunion",
+        "pixel_size_m": {"min": 0.5, "max": 1.0}, "smoothing_m": {"min": 2, "max": 2},
+        "color_distance_max": {"min": 15, "max": 15},
+        "min_mapping_area_m2": {"min": 500, "max": 500}, "crs": ["EPSG:2975"],
+    },
     "scales": {"exg": 0.1, "brightness": 50, "ndvi_mean": 0.2},
     "rules": [
         {"id": "vert_pir", "code": "3", "all": [{"feature": "ndvi_mean", "min": 0.4}]},
@@ -77,6 +84,12 @@ def test_regles_pir_et_repli_rgb():
     (lambda d: d["rules"][1].update(only_without=["pente"]), "only_without"),
     (lambda d: d.update(rules=[]), "aucune règle"),
     (lambda d: d.update(status=""), "status"),
+    (lambda d: d.pop("validity"), "validity"),
+    (lambda d: d["validity"].pop("smoothing_m"), "smoothing_m"),
+    (lambda d: d["validity"]["pixel_size_m"].update(min=2), "min <= max"),
+    (lambda d: d["validity"].update(crs=[]), "validity.crs"),
+    (lambda d: d["validity"].update(crs=["2975"]), "validity.crs"),
+    (lambda d: d["validity"].update(calibration_area=""), "calibration_area"),
 ])
 def test_regles_invalides_refusees(change, message):
     data = copy.deepcopy(BASE)
@@ -106,3 +119,45 @@ def test_caracteristiques_d_unite():
     black = unit_features([0, 0, 0], [0, 0, 0], None, 1.0)
     assert black["exg"] == black["blue_ratio"] == black["saturation"] == 0.0
     assert black["ndvi_mean"] is None
+
+
+REUNION_1M = {"pixel_size_m": 1.0, "smoothing_m": 2.0, "color_distance_max": 15.0,
+              "min_mapping_area_m2": 500.0, "crs": "EPSG:2975"}
+
+
+def test_regles_livrees_domaine_du_calage_v2():
+    validity = load_rules().validity
+    assert validity.crs == ("EPSG:2975",)
+    assert validity.ranges["pixel_size_m"] == (0.5, 1.0)
+    for pixel in (0.5, 1.0):
+        assert check_validity(load_rules(), {**REUNION_1M, "pixel_size_m": pixel})["in_domain"]
+
+
+def test_dans_le_domaine():
+    report = check_validity(parse_rules(BASE), REUNION_1M, ortho_source="ortho.tif")
+    assert report["in_domain"] and report["unit_status"] == "proposé"
+    assert report["gaps"] == [] and report["warnings"] == []
+    assert report["parameters"]["crs"] == "EPSG:2975"
+
+
+def test_hors_domaine_mayotte():
+    actual = {"pixel_size_m": 2.0, "smoothing_m": 2.0, "color_distance_max": 30.0,
+              "min_mapping_area_m2": 500.0, "crs": "EPSG:4471"}
+    report = check_validity(parse_rules(BASE), actual, ortho_source="C:/ortho_2023.tif")
+    assert not report["in_domain"] and report["unit_status"] == "proposé_hors_domaine"
+    assert {g["parameter"]: g["value"] for g in report["gaps"]} == {
+        "pixel_size_m": 2.0, "color_distance_max": 30.0, "crs": "EPSG:4471"}
+    text = " | ".join(report["warnings"])
+    assert "proposé_hors_domaine" in text and "pixel_size_m = 2.0 (domaine 0.5 à 1)" in text
+    assert "Règles calées sur Saint-Pierre, La Réunion" in text
+    assert "Chido" in text and "C:/ortho_2023.tif" in text
+    assert report["ortho_source"] == "C:/ortho_2023.tif"
+
+
+def test_parametre_inconnu_ou_autre_scr_hors_domaine():
+    rules = parse_rules(BASE)
+    report = check_validity(rules, {**REUNION_1M, "smoothing_m": None})
+    assert [g["parameter"] for g in report["gaps"]] == ["smoothing_m"]
+    other = check_validity(rules, {**REUNION_1M, "crs": "EPSG:32740"})
+    assert not other["in_domain"]
+    assert not any("Chido" in w for w in other["warnings"])     # Mayotte seulement

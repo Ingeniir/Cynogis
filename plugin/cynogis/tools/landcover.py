@@ -638,7 +638,10 @@ def delineate_landcover(
     puis ajoute la couche des unités au groupe « Cynogis ». Les unités sont des zones
     homogènes en couleur, chacune avec une classe PROPOSÉE par des règles déterministes
     (pays_code : grand poste de la nomenclature ou 0 Indéterminé, score qui n'est pas
-    une probabilité, statut « proposé », règle et provenance). Surfaces : plane
+    une probabilité, statut « proposé », règle et provenance). Règles calées à
+    La Réunion (EPSG:2975) pour un domaine de paramètres (data.validity) : hors de ce
+    domaine (autre résolution, lissage, fusion ou SCR, ex. Mayotte), statut
+    « proposé_hors_domaine » et avertissement. Surfaces : plane
     projetée 2D par unité (area_plan_m2) et total ellipsoïdal de référence. Si la
     préparation a une bande PIR (nir_band), champ ndvi_mean : NDVI moyen par unité,
     relatif (valeurs brutes de l'image, pas des réflectances). Limites du moteur : un
@@ -696,6 +699,7 @@ def delineate_landcover(
         "réglementaire ; le score n'est pas une probabilité.",
         "Limites en marches d'escalier sur la grille du raster, non simplifiées.",
         "Paramètres de fusion expérimentaux, pas une validation terrain.",
+        *report["validity"]["warnings"],
     ]
     ndvi = report["ndvi"]
     if ndvi:
