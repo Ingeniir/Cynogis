@@ -234,6 +234,7 @@ def test_real_ndvi_moyen_par_unite(tmp_path):
         raster_path=source, aoi_wkb=_full_aoi(height, width), aoi_crs_wkt=_wkt(),
         rgb_bands=[1, 2, 3], nir_band=4, output_parent=tmp_path / "preparations",
         config=PreparationConfig(validity_policy="respect_source_masks"),
+        source_label="ortho de test", acquisition_date="2022-06-30",
     )["output_directory"])
     seg = Path(persist.persist_segmentation(
         preparation_directory=prep, output_parent=tmp_path / "segmentations")["output_directory"])
@@ -246,6 +247,16 @@ def test_real_ndvi_moyen_par_unite(tmp_path):
     assert report["ndvi"]["field"] == "ndvi_mean"
     assert report["ndvi"]["units_without_ndvi"] == 0
     assert "nir" in report["inputs_sha256"]
+    # Traçabilité : champs de preparation.json recopiés, millésime dans la provenance.
+    prep_trace = json.loads((prep / "preparation.json").read_text(encoding="utf-8")
+                            )["traceability"]
+    assert prep_trace["ortho"]["method"] == "sha256"
+    assert prep_trace["acquisition_date"] == "2022-06-30"
+    saved = json.loads((run / "delineation.json").read_text(encoding="utf-8"))
+    for key in ("ortho", "source_label", "acquisition_date"):
+        assert saved["traceability"][key] == prep_trace[key]
+    assert saved["traceability"]["plugin_version"]
+    assert "scipy" in saved["versions"] and "numpy" in saved["versions"]
 
     regions = _band(run / "regions.tif")
     red = rgb[..., 0].astype(float)
@@ -254,6 +265,8 @@ def test_real_ndvi_moyen_par_unite(tmp_path):
     try:
         layer = dataset.GetLayerByName(delineate.LAYER_NAME)
         values = {f.GetField("unit_id"): f.GetField("ndvi_mean") for f in layer}
+        layer.ResetReading()
+        assert all(f.GetField("provenance").endswith("ortho millésime 2022") for f in layer)
     finally:
         dataset = None
     assert len(values) == report["diagnostics"]["units"]
@@ -304,6 +317,7 @@ def test_real_classification_proposee(case):
     saved = json.loads((Path(report["output_directory"]) / "delineation.json").read_text(
         encoding="utf-8"))
     assert saved["validity"] == validity
+    assert saved["traceability"]["acquisition_date"] is None          # millésime non fourni
     assert len(classification["rules"]["sha256"]) == 64
     for row in rows:
         item = BY_CODE[row["pays_code"]]
@@ -311,6 +325,7 @@ def test_real_classification_proposee(case):
         expected = "proposé" if row["regle"] is None else report["validity"]["unit_status"]
         assert row["statut"] == expected and row["pays_detail"] is None
         assert "expérimental" in row["provenance"]
+        assert row["provenance"].endswith("ortho millésime inconnu")
         if row["pays_code"] == "0":
             assert row["score"] is None and row["regle"] is None
         else:

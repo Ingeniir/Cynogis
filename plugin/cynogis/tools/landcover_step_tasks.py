@@ -33,6 +33,8 @@ def _run_preparation(step: PrepareLandcover, control) -> dict[str, Any]:
         aoi_crs_wkt=step.aoi_crs_wkt,
         rgb_bands=list(step.rgb_bands),
         nir_band=step.nir_band,
+        source_label=step.source_label,
+        acquisition_date=step.acquisition_date,
         output_parent=step.output_parent,
         config=step.config,
         control=control,
