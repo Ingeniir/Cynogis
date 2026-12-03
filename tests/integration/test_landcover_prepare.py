@@ -263,6 +263,65 @@ def test_four_band_orthophoto_uses_declared_rgb_bands(tmp_path):
     assert [b["band"] for b in report["source"]["bands"]] == [3, 2, 1]
 
 
+def _rgbi(tmp_path):
+    """Orthophoto RGB + PIR 4x4 ; pixel (0, 3) NoData sur la bande PIR seule."""
+    source = tmp_path / "rgbi.tif"
+    output = tmp_path / "outputs"
+    output.mkdir()
+    values = np.stack([np.full((4, 4), v, np.uint8) for v in (10, 20, 30, 200)])
+    values[3, 0, 3] = 0
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), 4, 4, 4, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_crs())
+        for index in range(4):
+            dataset.GetRasterBand(index + 1).WriteArray(values[index])
+        dataset.GetRasterBand(4).SetNoDataValue(0)
+    finally:
+        dataset.Close()
+    sample = {"source": source, "output": output,
+              "wkb": _wkb(_rectangle(341000, 7642398, 341002, 7642400))}
+    return sample, values
+
+
+def test_nir_band_is_exported_with_common_validity(tmp_path):
+    sample, values = _rgbi(tmp_path)
+    report = _run(sample, nir_band=4)
+    run = Path(report["output_directory"])
+
+    assert "image_nir.tif" in report["files"]
+    assert report["source"]["nir_band"] == 4
+    np.testing.assert_array_equal(_read(run / "image_nir.tif"), values[3])
+    np.testing.assert_array_equal(_read(run / "image_rgb.tif"), values[:3])
+
+    expected = np.ones((4, 4), dtype=bool)
+    expected[0, 3] = False                    # NoData PIR : exclu partout
+    np.testing.assert_array_equal(_read(run / "validity_mask.tif"), expected)
+    dataset = gdal.Open(str(run / "image_nir.tif"))
+    try:
+        band = dataset.GetRasterBand(1)
+        assert band.GetNoDataValue() is None
+        assert band.GetMaskFlags() & gdal.GMF_PER_DATASET
+        np.testing.assert_array_equal(band.GetMaskBand().ReadAsArray() != 0, expected)
+    finally:
+        dataset.Close()
+    assert report["counts"]["analysis_pixels"] == 15
+
+
+def test_without_nir_band_no_nir_output(tmp_path):
+    sample, _ = _rgbi(tmp_path)
+    report = _run(sample)
+    assert "image_nir.tif" not in report["files"]
+    assert report["counts"]["analysis_pixels"] == 16    # masque PIR ignoré
+
+
+def test_nir_band_among_rgb_is_rejected(tmp_path):
+    sample, _ = _rgbi(tmp_path)
+    with pytest.raises(ValueError, match="distinct"):
+        _run(sample, nir_band=3)
+    assert list(sample["output"].iterdir()) == []
+
+
 def test_two_band_raster_is_rejected(tmp_path):
     source = tmp_path / "two.tif"
     output = tmp_path / "outputs"

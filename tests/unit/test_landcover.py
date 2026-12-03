@@ -9,10 +9,25 @@ from cynogis.core.landcover import (
     PreparationConfig,
     aoi_window,
     resolve_output_parent,
+    validate_nir_band,
     validate_rgb_bands,
 )
 
 GRID = (341000.0, 0.5, 0.0, 7642400.0, 0.0, -0.5)
+
+
+def test_validate_nir_band():
+    assert validate_nir_band(None, (1, 2, 3), 3) is None
+    assert validate_nir_band(4, (1, 2, 3), 4) == 4
+
+
+@pytest.mark.parametrize(("nir", "message"), [
+    (5, "entre 1 et 4"), (0, "entre 1 et 4"), (2, "distinct"),
+    (True, "entier"), (4.0, "entier"), ("4", "entier"),
+])
+def test_validate_nir_band_rejects(nir, message):
+    with pytest.raises(ValueError, match=message):
+        validate_nir_band(nir, (1, 2, 3), 4)
 
 
 @pytest.mark.parametrize(("envelope", "expected"), [

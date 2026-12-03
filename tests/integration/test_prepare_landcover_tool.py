@@ -281,9 +281,12 @@ def test_registry_discovers_tool_through_existing_module():
         catalog = dispatcher.dispatch(request("list_tools")).data["tools"]
         entry = next(e for e in catalog if e["name"] == TOOL)
         schema = entry["input_schema"]
-        # output_parent : facultatif (racine imposée par Cynogis si omis).
-        assert sorted(schema["required"]) == sorted(set(signature) - {"output_parent"})
-        assert inspect.signature(spec.handler).parameters["output_parent"].default is None
+        # output_parent : facultatif (racine imposée par Cynogis si omis) ; nir_band aussi.
+        optional = {"output_parent", "nir_band"}
+        assert sorted(schema["required"]) == sorted(set(signature) - optional)
+        for name in optional:
+            assert inspect.signature(spec.handler).parameters[name].default is None
+        assert schema["properties"]["nir_band"]["type"] == "integer"
         assert schema["properties"]["rgb_bands"]["items"] == {"type": "integer"}
         assert schema["properties"]["validity_policy"]["enum"] == ["respect_source_masks"]
         dump = os.environ.get("CYNOGIS_CATALOG_DUMP")
@@ -514,6 +517,38 @@ def test_real_task_four_band_orthophoto_is_accepted():
         assert final.ok, final.error
         assert [b["band"] for b in final.data["source"]["bands"]] == [1, 2, 3]
         assert any("Bandes [4] non utilisées" in w for w in final.warnings), final.warnings
+
+
+def test_real_task_nir_band_is_exported():
+    with environment() as env:
+        raster, _ = env.raster(name="irc", bands=4)
+        aoi, fid = env.aoi()
+        dispatcher, audit = env.dispatcher()
+        started = dispatcher.dispatch(
+            request(TOOL, **params(raster, aoi, fid, env.output, nir_band=4)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        report = final.data
+        assert report["source"]["nir_band"] == 4
+        nir = Path(report["output_directory"]) / "image_nir.tif"
+        assert nir.is_file() and "image_nir.tif" in report["files"]
+        assert not any("non utilisées" in w for w in final.warnings), final.warnings
+        assert any("proche infrarouge" in w for w in final.warnings), final.warnings
+        entries = [e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
+        assert str(nir) in entries[-1]["outputs"]
+
+
+def test_invalid_nir_band_among_rgb():
+    with environment() as env:
+        raster, _ = env.raster(name="irc", bands=4)
+        aoi, fid = env.aoi()
+        dispatcher, _ = env.dispatcher()
+        response = dispatcher.dispatch(
+            request(TOOL, **params(raster, aoi, fid, env.output, nir_band=2)))
+        assert response.error["code"] == "INVALID_PARAMS", response.error
+        assert "distinct" in response.error["message"]
+        assert env.outputs() == []
 
 
 def test_invalid_two_band_raster():
