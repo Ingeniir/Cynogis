@@ -15,7 +15,7 @@ réelle ne sont utilisées.
 
 - test_registry_* : registre construit comme le plugin (TOOL_MODULES) ;
 - test_policy_*, test_invalid_* : vrai Dispatcher, rejet avant toute tâche ;
-- test_real_task_* : vrai ProcessingExecutor et vraie LandcoverPreparationTask ;
+- test_real_task_* : vrai ProcessingExecutor et vraie LandcoverStepTask ;
   test_real_task_cancel_* remplace prepare_native_inputs par un traitement contrôlé.
 
 CYNOGIS_CATALOG_DUMP=<fichier> : écrit l'entrée list_tools de l'outil (contrôle de
@@ -57,7 +57,7 @@ from qgis.core import (
     QgsRasterLayer,
     QgsVectorLayer,
 )
-from qgis.PyQt.QtCore import QCoreApplication, QObject
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QObject
 
 _QGS = QgsApplication.instance()
 if _QGS is None:
@@ -114,14 +114,15 @@ def patched(obj, name, value):
         setattr(obj, name, old)
 
 
-def make_geotiff(path: Path, width=4, height=4, epsg=2975) -> Path:
+def make_geotiff(path: Path, width=4, height=4, epsg=2975, bands=3) -> Path:
     reference = osr.SpatialReference()
     assert reference.ImportFromEPSG(epsg) == 0
-    dataset = gdal.GetDriverByName("GTiff").Create(str(path), width, height, 3, gdal.GDT_Byte)
+    dataset = gdal.GetDriverByName("GTiff").Create(
+        str(path), width, height, bands, gdal.GDT_Byte)
     try:
         dataset.SetGeoTransform(GRID)
         dataset.SetProjection(reference.ExportToWkt())
-        for index, value in enumerate((10, 20, 30)):
+        for index, value in enumerate((10, 20, 30, 200)[:bands]):
             values = np.full((height, width), value, np.uint8)
             values[1, 1] = 255                              # pixel NoData dans le périmètre
             band = dataset.GetRasterBand(index + 1)
@@ -229,6 +230,8 @@ def environment():
                 "verrou OBIA encore détenu alors qu'aucune tâche n'est active ; "
                 f"non restauré, dossier {env.root} conservé")
         QgsProject.instance().removeMapLayers(env.layers)
+        # deleteLater des couches : à traiter avant l'effacement (fichiers encore ouverts).
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.setProperty(GUARD, saved)
         if succeeded:
             shutil.rmtree(env.root)
@@ -280,9 +283,13 @@ def test_registry_discovers_tool_through_existing_module():
         catalog = dispatcher.dispatch(request("list_tools")).data["tools"]
         entry = next(e for e in catalog if e["name"] == TOOL)
         schema = entry["input_schema"]
-        # output_parent : facultatif (racine imposée par Cynogis si omis).
-        assert sorted(schema["required"]) == sorted(set(signature) - {"output_parent"})
-        assert inspect.signature(spec.handler).parameters["output_parent"].default is None
+        # output_parent : facultatif (racine imposée par Cynogis si omis) ; nir_band aussi.
+        optional = {"output_parent", "nir_band", "working_resolution_m",
+                    "source_label", "acquisition_date"}
+        assert sorted(schema["required"]) == sorted(set(signature) - optional)
+        for name in optional:
+            assert inspect.signature(spec.handler).parameters[name].default is None
+        assert schema["properties"]["nir_band"]["type"] == "integer"
         assert schema["properties"]["rgb_bands"]["items"] == {"type": "integer"}
         assert schema["properties"]["validity_policy"]["enum"] == ["respect_source_masks"]
         dump = os.environ.get("CYNOGIS_CATALOG_DUMP")
@@ -315,6 +322,7 @@ def test_invalid_parameters_create_no_output():
             "bandes": {"rgb_bands": [1, 1, 2]},
             "politique": {"validity_policy": "ignorer"},
             "entite": {"aoi_feature_id": 999},
+            "millesime": {"acquisition_date": "30/06/2022"},
         }
         for label, override in cases.items():
             response = dispatcher.dispatch(
@@ -450,7 +458,7 @@ def test_root_creation_failure_is_refused():
 def test_layer_id_and_feature_id_are_not_confused():
     # Régression : la couche du périmètre doit être cherchée par aoi_layer_id, jamais
     # par aoi_feature_id (sinon TypeError -> INTERNAL_ERROR pour tout appel valide).
-    # Les identifiants invalides sont refusés plus tôt par inspect_landcover_inputs :
+    # Les identifiants invalides sont refusés plus tôt par _inspect_landcover_inputs :
     # seul un appel valide atteint la recherche de couche du helper.
     with environment() as env:
         raster, _ = env.raster()
@@ -488,15 +496,117 @@ def test_invalid_crs_mismatch_is_rejected_without_transformation():
         assert env.outputs() == []
 
 
-def test_invalid_whole_raster_pixel_limit():
+def test_invalid_aoi_window_pixel_limit():
     with environment() as env:
         raster, _ = env.raster(name="grand", width=1001, height=1000)
-        aoi, fid = env.aoi()                                 # périmètre minuscule
+        whole = ("POLYGON ((341000 7641900, 341500.5 7641900, 341500.5 7642400, "
+                 "341000 7642400, 341000 7641900))")         # tout le raster
+        aoi, fid = env.aoi(wkt=whole)
         dispatcher, _ = env.dispatcher()
         response = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
         assert response.error["code"] == "INVALID_PARAMS", response.error
         assert "1 000 000" in response.error["message"]
+        assert "1001 x 1000" in response.error["message"]
         assert env.outputs() == []
+
+
+def test_real_task_four_band_orthophoto_is_accepted():
+    with environment() as env:
+        raster, _ = env.raster(name="rgbi", bands=4)          # RGB + PIR
+        aoi, fid = env.aoi()
+        dispatcher, _ = env.dispatcher()
+        started = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        assert [b["band"] for b in final.data["source"]["bands"]] == [1, 2, 3]
+        assert any("Bandes [4] non utilisées" in w for w in final.warnings), final.warnings
+
+
+def test_real_task_nir_band_is_exported():
+    with environment() as env:
+        raster, _ = env.raster(name="irc", bands=4)
+        aoi, fid = env.aoi()
+        dispatcher, audit = env.dispatcher()
+        started = dispatcher.dispatch(
+            request(TOOL, **params(raster, aoi, fid, env.output, nir_band=4)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        report = final.data
+        assert report["source"]["nir_band"] == 4
+        nir = Path(report["output_directory"]) / "image_nir.tif"
+        assert nir.is_file() and "image_nir.tif" in report["files"]
+        assert not any("non utilisées" in w for w in final.warnings), final.warnings
+        assert any("proche infrarouge" in w for w in final.warnings), final.warnings
+        entries = [e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
+        assert str(nir) in entries[-1]["outputs"]
+
+
+def test_invalid_nir_band_among_rgb():
+    with environment() as env:
+        raster, _ = env.raster(name="irc", bands=4)
+        aoi, fid = env.aoi()
+        dispatcher, _ = env.dispatcher()
+        response = dispatcher.dispatch(
+            request(TOOL, **params(raster, aoi, fid, env.output, nir_band=2)))
+        assert response.error["code"] == "INVALID_PARAMS", response.error
+        assert "distinct" in response.error["message"]
+        assert env.outputs() == []
+
+
+def test_real_task_working_resolution_covers_large_aoi():
+    with environment() as env:
+        raster, _ = env.raster(name="grand", width=1001, height=1000)
+        whole = ("POLYGON ((341000 7641900, 341500.5 7641900, 341500.5 7642400, "
+                 "341000 7642400, 341000 7641900))")          # 1 001 000 pixels natifs
+        aoi, fid = env.aoi(wkt=whole)
+        dispatcher, _ = env.dispatcher()
+        refused = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert "working_resolution_m" in refused.error["message"], refused.error
+        started = dispatcher.dispatch(request(
+            TOOL, **params(raster, aoi, fid, env.output, working_resolution_m=1.0)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        grid = final.data["grid"]
+        assert (grid["width"], grid["height"]) == (501, 500)      # dernier bloc partiel
+        assert grid["geotransform"][1] == 1.0
+        assert any("Résolution de travail 1 m" in w for w in final.warnings)
+        invalid = dispatcher.dispatch(request(
+            TOOL, **params(raster, aoi, fid, env.output, working_resolution_m=0.8)))
+        assert invalid.error["code"] == "INVALID_PARAMS"
+        assert "multiple entier" in invalid.error["message"]
+
+
+def test_invalid_two_band_raster():
+    with environment() as env:
+        raster, _ = env.raster(name="deux", bands=2)
+        aoi, fid = env.aoi()
+        dispatcher, _ = env.dispatcher()
+        response = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert response.error["code"] == "INVALID_PARAMS", response.error
+        assert env.outputs() == []
+
+
+def test_real_task_large_raster_small_aoi_reads_window_only():
+    with environment() as env:
+        raster, _ = env.raster(name="grand", width=1001, height=1000)
+        aoi, fid = env.aoi()                                 # périmètre de 4 x 4 pixels
+        dispatcher, _ = env.dispatcher()
+        started = dispatcher.dispatch(request(TOOL, **params(raster, aoi, fid, env.output)))
+        assert started.ok and started.job_id, started.error
+        final = final_response(dispatcher, started.job_id)
+        assert final.ok, final.error
+        report = final.data
+        assert (report["grid"]["width"], report["grid"]["height"]) == (4, 4)
+        assert report["grid"]["geotransform"] == list(GRID)
+        assert report["source_window"] == {
+            "xoff": 0, "yoff": 0, "width": 4, "height": 4,
+            "source_width": 1001, "source_height": 1000,
+            "resampling_factor": 1, "resampling": None,
+        }
+        assert report["counts"]["total_pixels"] == 16
 
 
 # --- Vraie tâche ---------------------------------------------------------------------------
@@ -553,8 +663,13 @@ def test_real_task_end_to_end():
         assert excluded >= 1
         assert any(f"{excluded} pixels du périmètre sont exclus" in w for w in final.warnings)
         assert any("sans prouver une absence réelle de donnée" in w for w in final.warnings)
+        trace = report["traceability"]                      # params absents : warnings
+        assert trace["ortho"]["sha256"] == source_hash and trace["acquisition_date"] is None
+        assert any("source_label absent" in w for w in final.warnings)
+        assert any("acquisition_date absent" in w for w in final.warnings)
+        assert "scipy" in report["versions"]
 
-        entries = [e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
+        entries =[e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
         assert len(entries) == 1
         assert sorted(entries[0]["outputs"]) == sorted(
             str(directory / name) for name in report["files"])

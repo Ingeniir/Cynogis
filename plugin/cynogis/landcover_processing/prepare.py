@@ -2,7 +2,9 @@
 
 Dépendances : NumPy et osgeo.
 Aucun import QGIS ou Qt.
-Version initiale réservée aux petits extraits, sans rééchantillonnage.
+Seule la fenêtre couvrant le périmètre est lue (limite max_pixels sur la grille de
+travail). Résolution native, ou résolution de travail facultative multiple entier de
+la native (moyenne par blocs des pixels valides, voir resample.py).
 """
 
 from __future__ import annotations
@@ -18,8 +20,24 @@ from pathlib import Path
 import numpy as np
 from osgeo import gdal, ogr, osr
 
-from ..core.landcover import PreparationConfig, validate_rgb_bands
-from ..core.landcover_execution import PreparationControl
+from ..core.landcover import (
+    PreparationConfig,
+    aoi_window,
+    coarse_window,
+    compare_aoi_area,
+    resampling_factor,
+    validate_nir_band,
+    validate_rgb_bands,
+)
+from ..core.landcover_execution import LandcoverControl, landcover_control
+from ..core.landcover_trace import (
+    library_versions,
+    ortho_fingerprint,
+    parse_acquisition_date,
+    traceability,
+)
+from .resample import block_mean
+from .segment import MAX_REQUESTED_SEGMENTS
 
 
 def _check(code, operation: str) -> None:
@@ -56,7 +74,29 @@ def _json_number(value):
     return str(value)
 
 
-def _read_source(path: Path, bands: list[int], config: PreparationConfig):
+def _aoi_geometry(wkb: bytes):
+    geometry = ogr.CreateGeometryFromWkb(wkb)
+    if geometry is None:
+        raise ValueError("WKB du périmètre illisible.")
+
+    if geometry.GetGeometryName() not in {"POLYGON", "MULTIPOLYGON"}:
+        raise ValueError("Un polygone ou multipolygone linéaire est nécessaire.")
+
+    if geometry.IsEmpty() or not geometry.IsValid():
+        raise ValueError("Le périmètre est vide ou invalide.")
+    return geometry
+
+
+def _read_source(
+    path: Path, bands: list[int], config: PreparationConfig, aoi, aoi_crs_wkt: str,
+    nir_band: int | None = None,
+):
+    """Lit seulement la fenêtre du raster qui couvre l'emprise du périmètre.
+
+    max_pixels porte sur cette fenêtre, pas sur le raster entier.
+    Avec nir_band, la bande PIR est lue aussi et son masque entre dans validity.
+    Retour : (rgb, nir ou None, validity, grid, metadata, window).
+    """
     if not path.is_file():
         raise ValueError("Le fichier raster local est introuvable.")
 
@@ -69,14 +109,16 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
     )
 
     with _dataset(opened) as source:
-        if source.RasterCount != 3:
-            raise ValueError("Cette version exige exactement trois bandes.")
+        # 3 bandes (RGB) ou plus (ex. RGB + PIR) : seules rgb_bands sont lues.
+        if source.RasterCount < 3:
+            raise ValueError("Cette version exige au moins trois bandes.")
 
         selected = validate_rgb_bands(bands, source.RasterCount)
+        nir = validate_nir_band(nir_band, selected, source.RasterCount)
         width, height = source.RasterXSize, source.RasterYSize
 
-        if width <= 0 or height <= 0 or width * height > config.max_pixels:
-            raise ValueError("Dimensions invalides ou limite max_pixels dépassée.")
+        if width <= 0 or height <= 0:
+            raise ValueError("Dimensions du raster invalides.")
 
         transform = source.GetGeoTransform(can_return_null=True)
         if transform is None or not all(math.isfinite(v) for v in transform):
@@ -104,28 +146,55 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
         ):
             raise ValueError("Le SCR doit être projeté et exprimé en mètres.")
 
+        if not reference.IsSame(_srs(aoi_crs_wkt)):
+            raise ValueError("Le périmètre et le raster doivent avoir le même SCR.")
+
+        factor = resampling_factor(config.working_resolution_m, transform[1])
+        xoff, yoff, win_width, win_height = aoi_window(
+            aoi.GetEnvelope(), transform, width, height
+        )
+        # Fenêtre de travail alignée sur des blocs de factor x factor pixels natifs.
+        col0, row0, work_width, work_height = coarse_window(
+            xoff, yoff, win_width, win_height, factor
+        )
+        if work_width * work_height > config.max_pixels:
+            raise ValueError(
+                f"Fenêtre du périmètre de {work_width} x {work_height} pixels de travail : "
+                f"limite max_pixels ({config.max_pixels}) dépassée."
+            )
+        # Pixels natifs lus : blocs entiers, rognés au raster (le reste est complété
+        # comme invalide). ponytail: lecture native en une fois, ≤ k² x max_pixels
+        # pixels ; lecture par bandes de lignes si la mémoire devient limitante.
+        read_x, read_y = col0 * factor, row0 * factor
+        read_width = min((col0 + work_width) * factor, width) - read_x
+        read_height = min((row0 + work_height) * factor, height) - read_y
+        padded = (work_height * factor, work_width * factor)
+
         arrays = []
-        validity = np.ones((height, width), dtype=bool)
+        validity = np.zeros(padded, dtype=bool)
+        validity[:read_height, :read_width] = True
         metadata = []
 
-        for index in selected:
+        for index in (*selected, nir) if nir else selected:
             band = source.GetRasterBand(index)
             if band.DataType != gdal.GDT_Byte:
                 raise ValueError("Toutes les bandes sélectionnées doivent être Byte.")
 
-            values = band.ReadAsArray()
-            mask = band.GetMaskBand().ReadAsArray()
+            values = band.ReadAsArray(read_x, read_y, read_width, read_height)
+            mask = band.GetMaskBand().ReadAsArray(read_x, read_y, read_width, read_height)
 
             if (
                 values is None
                 or mask is None
-                or values.shape != (height, width)
-                or mask.shape != (height, width)
+                or values.shape != (read_height, read_width)
+                or mask.shape != (read_height, read_width)
             ):
                 raise RuntimeError("Lecture incomplète d'une bande ou de son masque.")
 
-            arrays.append(values)
-            validity &= mask != 0
+            full = np.zeros(padded, dtype=np.uint8)
+            full[:read_height, :read_width] = values
+            arrays.append(full)
+            validity[:read_height, :read_width] &= mask != 0
             metadata.append({
                 "band": index,
                 "color_interpretation": gdal.GetColorInterpretationName(
@@ -135,31 +204,37 @@ def _read_source(path: Path, bands: list[int], config: PreparationConfig):
                 "mask_flags": band.GetMaskFlags(),
             })
 
+        stacked = np.stack(arrays)
+        if factor > 1:
+            stacked, validity = block_mean(stacked, validity, factor)
+
+        # Grille de travail : origine du premier bloc, pixel de factor x la taille native.
         grid = {
-            "width": width,
-            "height": height,
-            "geotransform": list(transform),
+            "width": work_width,
+            "height": work_height,
+            "geotransform": [
+                transform[0] + read_x * transform[1], transform[1] * factor, 0.0,
+                transform[3] + read_y * transform[5], 0.0, transform[5] * factor,
+            ],
             "crs_wkt": projection,
         }
-        return np.stack(arrays), validity, grid, metadata
+        window = {
+            "xoff": read_x, "yoff": read_y, "width": read_width, "height": read_height,
+            "source_width": width, "source_height": height,
+            "resampling_factor": factor,
+            "resampling": (
+                None if factor == 1 else
+                "moyenne par blocs des pixels natifs valides ; pixel de travail valide "
+                "si au moins la moitié du bloc est valide"
+            ),
+        }
+        if nir:
+            return stacked[:3], stacked[3], validity, grid, metadata, window
+        return stacked, None, validity, grid, metadata, window
 
 
-def _aoi_mask(wkb: bytes, crs_wkt: str, grid: dict):
+def _aoi_mask(geometry, grid: dict):
     reference = _srs(grid["crs_wkt"])
-    aoi_reference = _srs(crs_wkt)
-
-    if not reference.IsSame(aoi_reference):
-        raise ValueError("Le périmètre et le raster doivent avoir le même SCR.")
-
-    geometry = ogr.CreateGeometryFromWkb(wkb)
-    if geometry is None:
-        raise ValueError("WKB du périmètre illisible.")
-
-    if geometry.GetGeometryName() not in {"POLYGON", "MULTIPOLYGON"}:
-        raise ValueError("Un polygone ou multipolygone linéaire est nécessaire.")
-
-    if geometry.IsEmpty() or not geometry.IsValid():
-        raise ValueError("Le périmètre est vide ou invalide.")
 
     driver_name = (
         "MEM"
@@ -300,7 +375,7 @@ def _verify_raster(path: Path, expected, grid: dict, *, validity=None) -> None:
                     raise RuntimeError("Le masque RGB doit être commun aux bandes.")
                 if not np.array_equal(mask != 0, validity):
                     raise RuntimeError("Masque RGB différent de validity_mask.")
-                if band.GetColorInterpretation() != colors[index - 1]:
+                if len(arrays) == 3 and band.GetColorInterpretation() != colors[index - 1]:
                     raise RuntimeError("Interprétation RGB incorrecte.")
 
 
@@ -312,7 +387,12 @@ def prepare_native_inputs(
     rgb_bands: list[int],
     output_parent: Path,
     config: PreparationConfig,
-    control: PreparationControl | None = None,
+    control: LandcoverControl | None = None,
+    nir_band: int | None = None,
+    source_label: str | None = None,
+    acquisition_date: str | None = None,
+    aoi_area_m2: float | None = None,
+    aoi_area_method: str | None = None,
 ) -> dict:
     """Prépare un petit extrait sans modifier ses valeurs ni sa grille.
 
@@ -323,7 +403,7 @@ def prepare_native_inputs(
     détecter une annulation entre les phases. Les callbacks s'exécutent
     dans le thread appelant ; ils ne doivent pas manipuler l'interface.
 
-    Une annulation détectée lève PreparationCancelledError. Si un dossier
+    Une annulation détectée lève LandcoverCancelledError. Si un dossier
     d'exécution a été créé, son nettoyage est tenté avant propagation.
     Un échec du nettoyage lève RuntimeError, avec l'exception initiale
     conservée comme cause.
@@ -337,14 +417,16 @@ def prepare_native_inputs(
     gérer cette annulation tardive avant de publier le résultat à l'utilisateur.
 
     Aucun callback n'est appelé après publication du manifeste.
+
+    nir_band (facultatif) : bande proche infrarouge exportée telle quelle dans
+    image_nir.tif, même grille ; son masque source entre dans validity_mask.
+
+    aoi_area_m2 / aoi_area_method (facultatifs) : surface du périmètre mesurée par
+    l'appelant ; comparée à la surface d'analyse dans report["areas"] (écart, warning).
+    report["slic"] : surface cible SLIC minimale pour rester sous la limite de graines.
     """
 
-    if control is None:
-        control = PreparationControl()
-    elif type(control) is not PreparationControl:
-        # Type exact : un SegmentationControl lèverait une annulation que les
-        # jobs ne reconnaissent pas comme une annulation de préparation.
-        raise ValueError("control doit être une PreparationControl.")
+    control = landcover_control(control, "Préparation OBIA")
 
     control.checkpoint(0)
 
@@ -357,11 +439,14 @@ def prepare_native_inputs(
     if not output_parent.is_dir():
         raise ValueError("Le dossier parent de sortie doit déjà exister.")
 
-    rgb, validity, grid, band_metadata = _read_source(
-        raster_path, rgb_bands, config
+    acquisition_date = parse_acquisition_date(acquisition_date)
+    geometry = _aoi_geometry(aoi_wkb)
+    ortho = ortho_fingerprint(raster_path)                  # avant lecture : source servie
+    rgb, nir, validity, grid, band_metadata, window = _read_source(
+        raster_path, rgb_bands, config, geometry, aoi_crs_wkt, nir_band
     )
     control.checkpoint(20)
-    aoi = _aoi_mask(aoi_wkb, aoi_crs_wkt, grid)
+    aoi = _aoi_mask(geometry, grid)
     control.checkpoint(30)
 
     if not np.any(aoi):
@@ -388,6 +473,9 @@ def prepare_native_inputs(
         != counts["valid_pixels_whole_raster"] + counts["invalid_pixels_whole_raster"]
     ):
         raise RuntimeError("Comptages incohérents.")
+    # Surface d'analyse plane : pixels d'analyse fois surface d'un pixel de travail.
+    analysis_area = counts["analysis_pixels"] * abs(
+        grid["geotransform"][1] * grid["geotransform"][5])
 
     control.checkpoint(35)
 
@@ -400,24 +488,27 @@ def prepare_native_inputs(
             "validity_mask.tif": validity.astype(np.uint8),
             "analysis_mask.tif": analysis.astype(np.uint8),
         }
+        if nir is not None:
+            products["image_nir.tif"] = nir
+        masked = {"image_rgb.tif", "image_nir.tif"}
 
         for index, (name, values) in enumerate(products.items()):
-            control.checkpoint(40 + 10 * index)
+            control.checkpoint(40 + 40 * index // len(products))
             _write_raster(
                 run / name,
                 values,
                 grid,
-                validity=validity if name == "image_rgb.tif" else None,
+                validity=validity if name in masked else None,
             )
 
 
         for index, (name, values) in enumerate(products.items()):
-            control.checkpoint(80 + 4 * index)
+            control.checkpoint(80 + 16 * index // len(products))
             _verify_raster(
                 run / name,
                 values,
                 grid,
-                validity=validity if name == "image_rgb.tif" else None,
+                validity=validity if name in masked else None,
             )
 
         control.checkpoint(97)
@@ -436,24 +527,36 @@ def prepare_native_inputs(
             "source": {
                 "path": str(raster_path),
                 "rgb_bands": list(rgb_bands),
+                "nir_band": nir_band,
                 "bands": band_metadata,
                 "georeferencing": "internal_geotiff",
             },
             "configuration": config.to_dict(),
             "grid": grid,
+            # ponytail: les comptages « *_whole_raster » gardent leur nom (schéma 1,
+            # relus par persist.py) mais portent sur cette fenêtre, pas sur la source.
+            "source_window": window,
             "aoi": {
                 "wkb_sha256": hashlib.sha256(aoi_wkb).hexdigest(),
                 "crs_wkt": aoi_crs_wkt,
                 "rasterization": "GDAL standard, ALL_TOUCHED=FALSE",
             },
-            "versions": {
-                "gdal": gdal.VersionInfo("RELEASE_NAME"),
-                "numpy": np.__version__,
-            },
+            "versions": {"gdal": gdal.VersionInfo("RELEASE_NAME"), **library_versions()},
+            "traceability": traceability(ortho, source_label, acquisition_date),
             "counts": counts,
+            "areas": (None if aoi_area_m2 is None else compare_aoi_area(
+                aoi_area_m2, aoi_area_method or "non précisée", analysis_area)),
+            "slic": {
+                "max_requested_segments": MAX_REQUESTED_SEGMENTS,
+                # Plus petite surface cible acceptée par la segmentation, arrondie au
+                # centième supérieur (formule : surface d'analyse / graines maximales).
+                "min_target_segment_area_m2":
+                    math.ceil(analysis_area / MAX_REQUESTED_SEGMENTS * 100) / 100,
+            },
             "mask_semantics": {
                 "binary_masks": "0=false, 1=true; no numeric NoData",
                 "image_rgb_mask": "validity_mask",
+                "image_nir_mask": "validity_mask" if nir is not None else None,
                 "processing_mask": "analysis_mask = aoi_mask AND validity_mask",
             },
             "files": sorted([*files, "preparation.json"]),

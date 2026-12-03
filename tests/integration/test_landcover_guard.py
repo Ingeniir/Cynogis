@@ -177,7 +177,7 @@ def test_executor_constructor_failure_releases_guard():
     def broken(*_args, **_kwargs):
         raise RuntimeError("constructeur refusé (double)")
 
-    with isolated_property() as app, patched(tasks_mod, "LandcoverPreparationTask", broken):
+    with isolated_property() as app, patched(tasks_mod, "LandcoverStepTask", broken):
         executor = tasks_mod.ProcessingExecutor()
         try:
             executor.start(step(), lambda _v, _e: None)

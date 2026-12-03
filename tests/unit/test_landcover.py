@@ -5,117 +5,56 @@ from pathlib import Path
 import pytest
 
 from cynogis.core.landcover import (
-    LandcoverConfig,
+    DelineationConfig,
     PreparationConfig,
+    aoi_window,
+    coarse_window,
+    resampling_factor,
     resolve_output_parent,
+    validate_nir_band,
     validate_rgb_bands,
 )
 
-
-def test_default_config():
-    config = LandcoverConfig()
-
-    assert config.working_resolution_m == 0.5
-    assert config.segment_min_area_m2 == 5.0
-    assert config.min_mapping_area_m2 == 150.0
-    assert config.simplification_m == 0.75
-    assert config.preserve_linear_features is True
+GRID = (341000.0, 0.5, 0.0, 7642400.0, 0.0, -0.5)
 
 
-@pytest.mark.parametrize(
-    "field",
-    [
-        "working_resolution_m",
-        "segment_min_area_m2",
-        "min_mapping_area_m2",
-    ],
-)
-@pytest.mark.parametrize(
-    "value",
-    [0, -1, float("nan"), float("inf"), float("-inf"), True, "1", None],
-)
-def test_positive_parameters_reject_invalid_values(field, value):
-    with pytest.raises(ValueError, match=field):
-        LandcoverConfig(**{field: value})
+def test_validate_nir_band():
+    assert validate_nir_band(None, (1, 2, 3), 3) is None
+    assert validate_nir_band(4, (1, 2, 3), 4) == 4
 
 
-@pytest.mark.parametrize(
-    "value",
-    [-1, float("nan"), float("inf"), float("-inf"), True, "1", None],
-)
-def test_simplification_rejects_invalid_values(value):
-    with pytest.raises(ValueError, match="simplification_m"):
-        LandcoverConfig(simplification_m=value)
+@pytest.mark.parametrize(("nir", "message"), [
+    (5, "entre 1 et 4"), (0, "entre 1 et 4"), (2, "distinct"),
+    (True, "entier"), (4.0, "entier"), ("4", "entier"),
+])
+def test_validate_nir_band_rejects(nir, message):
+    with pytest.raises(ValueError, match=message):
+        validate_nir_band(nir, (1, 2, 3), 4)
 
 
-def test_zero_simplification_is_allowed():
-    config = LandcoverConfig(simplification_m=0)
-
-    assert config.simplification_m == 0
-
-
-@pytest.mark.parametrize("value", [0, 1, "true", None])
-def test_linear_protection_requires_boolean(value):
-    with pytest.raises(ValueError, match="preserve_linear_features"):
-        LandcoverConfig(preserve_linear_features=value)
+@pytest.mark.parametrize(("envelope", "expected"), [
+    ((341000, 341002, 7642398, 7642400), (0, 0, 4, 4)),        # aligné sur la grille
+    ((341001.2, 341001.8, 7642398.1, 7642399.4), (2, 1, 2, 3)),  # arrondi vers l'extérieur
+    ((340990, 341010, 7642390, 7642410), (0, 0, 10, 10)),      # borné au raster
+    ((341004, 341010, 7642395, 7642396), (8, 8, 2, 2)),        # déborde en bas à droite
+])
+def test_aoi_window(envelope, expected):
+    assert aoi_window(envelope, GRID, 10, 10) == expected
 
 
-def test_linear_protection_can_be_disabled():
-    config = LandcoverConfig(preserve_linear_features=False)
-
-    assert config.preserve_linear_features is False
-
-
-def test_segments_cannot_be_coarser_than_mapping_units():
-    with pytest.raises(ValueError, match="segment_min_area_m2"):
-        LandcoverConfig(
-            segment_min_area_m2=200,
-            min_mapping_area_m2=100,
-        )
-
-
-def test_equal_area_thresholds_are_allowed():
-    config = LandcoverConfig(
-        segment_min_area_m2=100,
-        min_mapping_area_m2=100,
-    )
-
-    assert config.segment_min_area_m2 == config.min_mapping_area_m2
-
-
-def test_config_is_immutable():
-    config = LandcoverConfig()
-
-    with pytest.raises(FrozenInstanceError):
-        config.working_resolution_m = 2.0
-
-
-def test_config_is_json_serializable():
-    config = LandcoverConfig()
-
-    payload = json.dumps(config.to_dict(), allow_nan=False)
-
-    assert json.loads(payload) == {
-        "working_resolution_m": 0.5,
-        "segment_min_area_m2": 5.0,
-        "min_mapping_area_m2": 150.0,
-        "simplification_m": 0.75,
-        "preserve_linear_features": True,
-    }
-
-
-def test_serialized_data_is_independent():
-    config = LandcoverConfig()
-    data = config.to_dict()
-
-    data["working_resolution_m"] = 20
-
-    assert config.working_resolution_m == 0.5
+@pytest.mark.parametrize("envelope", [
+    (341010, 341020, 7642398, 7642400),   # à droite du raster
+    (340990, 341000, 7642398, 7642400),   # bord commun seulement
+])
+def test_aoi_window_outside_raster(envelope):
+    with pytest.raises(ValueError, match="ne recouvre pas"):
+        aoi_window(envelope, GRID, 10, 10)
 
 
 def test_extremely_large_number_is_rejected():
-    with pytest.raises(ValueError, match="working_resolution_m"):
-        LandcoverConfig(working_resolution_m=10**1000)
+    with pytest.raises(ValueError, match="min_mapping_area_m2"):
+        DelineationConfig(min_mapping_area_m2=10**1000)
+
 
 def test_rgb_bands_accepts_three_band_raster():
     assert validate_rgb_bands([1, 2, 3], 3) == (1, 2, 3)
@@ -160,6 +99,7 @@ def test_preparation_default_limit():
     assert config.to_dict() == {
         "validity_policy": "respect_source_masks",
         "max_pixels": 1_000_000,
+        "working_resolution_m": None,
     }
 
 
@@ -296,3 +236,79 @@ def test_output_parent_case_variant_on_windows(root):
 def test_output_root_must_be_absolute():
     with pytest.raises(ValueError, match="absolu"):
         resolve_output_parent(None, Path("relatif"))
+
+
+@pytest.mark.parametrize(("working", "native", "factor"), [
+    (None, 0.5, 1), (0.5, 0.5, 1), (2, 0.5, 4), (2.0000001, 0.5, 4), (1.5, 0.5, 3),
+    (10, 0.5, 20),
+])
+def test_resampling_factor(working, native, factor):
+    assert resampling_factor(working, native) == factor
+
+
+@pytest.mark.parametrize(("working", "message"), [
+    (1.2, "multiple entier"), (0.2, "multiple entier"), (10.5, "au plus 20"),
+    (0, "strictement positif"), (True, "nombre"), (float("nan"), "fini"),
+])
+def test_resampling_factor_rejects(working, message):
+    with pytest.raises(ValueError, match=message):
+        resampling_factor(working, 0.5)
+
+
+def test_preparation_working_resolution_validated():
+    assert PreparationConfig(validity_policy="respect_source_masks",
+                             working_resolution_m=2.0).working_resolution_m == 2.0
+    with pytest.raises(ValueError, match="working_resolution_m"):
+        PreparationConfig(validity_policy="respect_source_masks", working_resolution_m=-1)
+
+
+@pytest.mark.parametrize(("native", "factor", "expected"), [
+    ((0, 0, 4, 4), 1, (0, 0, 4, 4)),
+    ((0, 0, 4, 4), 2, (0, 0, 2, 2)),
+    ((3, 5, 4, 2), 4, (0, 1, 2, 1)),      # colonnes 3..6 → blocs 0..1 ; lignes 5..6 → 1
+    ((1, 1, 1, 1), 3, (0, 0, 1, 1)),
+])
+def test_coarse_window(native, factor, expected):
+    assert coarse_window(*native, factor) == expected
+
+
+def test_block_mean_valid_pixels_only():
+    np = pytest.importorskip("numpy")
+    from cynogis.landcover_processing.resample import block_mean
+
+    bands = np.array([
+        [[10, 20, 255, 0], [30, 40, 255, 0]],
+        [[1, 2, 3, 4], [5, 6, 7, 8]],
+    ], dtype=np.uint8)
+    valid = np.array([[True, True, False, True], [True, True, False, False]])
+    means, ok = block_mean(bands, valid, 2)
+    # Bloc gauche : 4 pixels valides ; bloc droit : 1 valide sur 4 (< 50 %) → invalide,
+    # mais la valeur 255 (NoData) n'entre pas dans sa moyenne.
+    assert means[:, 0, 0].tolist() == [25, 4] and ok.tolist() == [[True, False]]
+    assert means[:, 0, 1].tolist() == [0, 4]
+    with pytest.raises(ValueError, match="incompatibles"):
+        block_mean(bands, valid, 3)
+
+
+def test_doctest_du_reechantillonnage():
+    pytest.importorskip("numpy")
+    import doctest
+
+    from cynogis.landcover_processing import resample
+
+    result = doctest.testmod(resample)
+    assert result.attempted > 0 and result.failed == 0
+
+
+def test_comparaison_surface_perimetre():
+    from cynogis.core.landcover import AOI_AREA_TOLERANCE, compare_aoi_area
+
+    assert AOI_AREA_TOLERANCE == 0.01
+    close = compare_aoi_area(640_000.0, "ellipsoïdale (EPSG:7019)", 640_064.0)
+    assert close["relative_deviation"] == pytest.approx(0.0001)
+    assert close["warning"] is None and close["aoi_area_method"].startswith("ellipsoïdale")
+    far = compare_aoi_area(640_000.0, "ellipsoïdale (EPSG:7019)", 620_000.0)
+    assert far["relative_deviation"] == pytest.approx(-0.03125)
+    assert "-3.1%" in far["warning"] and "hors de l'emprise" in far["warning"]
+    with pytest.raises(ValueError):
+        compare_aoi_area(0.0, "x", 10.0)

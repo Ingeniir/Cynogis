@@ -19,7 +19,6 @@ import contextlib
 import json
 import os
 import sys
-import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -45,12 +44,17 @@ if _QGS is None:
     _QGS = QgsApplication([], True)
     _QGS.initQgis()
 
+from _temp_root import TempRoot, module_fixture  # noqa: E402
+
 import cynogis.plugin as plugin_mod  # noqa: E402
 from cynogis.bridge import connection  # noqa: E402
 from cynogis.bridge.protocol import PROTOCOL_VERSION, Response  # noqa: E402
 from cynogis.bridge.server import HOST, BridgeServer  # noqa: E402
 
-TMP = Path(tempfile.mkdtemp(prefix="cynogis_bridge_test_"))
+TMP = TempRoot("cynogis_bridge_test_")  # effacé en fin de fichier si tout passe
+if __name__ != "__main__":
+    _clean_temp_root = module_fixture(pytest, TMP)
+
 
 
 # --- Outils -------------------------------------------------------------------------------
@@ -587,5 +591,6 @@ if __name__ == "__main__":
             traceback.print_exc()
         else:
             print(f"PASS {name}")
+    TMP.close(failed=bool(failed))
     print(f"{len(tests) - failed} réussis, {failed} échoués")
     sys.exit(1 if failed else 0)

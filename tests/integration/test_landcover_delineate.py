@@ -24,10 +24,8 @@ from test_persist_features import _run as _run_features  # noqa: E402
 
 from cynogis.core.landcover import DelineationConfig  # noqa: E402
 from cynogis.core.landcover_execution import (  # noqa: E402
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 from cynogis.landcover_processing import delineate  # noqa: E402
 
@@ -91,7 +89,7 @@ class Recorder:
 # --- Caractéristiques : contrôle coopératif ------------------------------------------------
 def test_real_caracteristiques_sequence(case):
     recorder = Recorder()
-    _run_features(case, control=recorder.make(FeatureExtractionControl))
+    _run_features(case, control=recorder.make(LandcoverControl))
     assert recorder.received == [float(v) for v in FEATURE_CHECKPOINTS]
 
 
@@ -99,21 +97,21 @@ def test_real_caracteristiques_sequence(case):
 def test_real_caracteristiques_annulation(case, cancel_at):
     out = case["root"] / "annulation"
     out.mkdir()
-    with pytest.raises(FeatureExtractionCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run_features(case, output_parent=out,
-                      control=Recorder(cancel_at).make(FeatureExtractionControl))
+                      control=Recorder(cancel_at).make(LandcoverControl))
     assert list(out.iterdir()) == []
 
 
 def test_caracteristiques_controle_de_type_incorrect(case):
-    with pytest.raises(ValueError, match="FeatureExtractionControl"):
-        _run_features(case, control=DelineationControl())
+    with pytest.raises(ValueError, match="LandcoverControl"):
+        _run_features(case, control=object())
 
 
 # --- Délimitation réelle -------------------------------------------------------------------
 def test_real_delimitation_complete(case):
     recorder = Recorder()
-    report = _delineate(case, control=recorder.make(DelineationControl))
+    report = _delineate(case, control=recorder.make(LandcoverControl))
     run = Path(report["output_directory"])
 
     assert recorder.received == [float(v) for v in DELINEATION_CHECKPOINTS]
@@ -184,8 +182,8 @@ def test_refus_sources_identiques(case):
 # --- Annulation et échecs ------------------------------------------------------------------
 @pytest.mark.parametrize("cancel_at", DELINEATION_CHECKPOINTS)
 def test_real_annulation_a_chaque_checkpoint(case, cancel_at):
-    with pytest.raises(DelineationCancelledError):
-        _delineate(case, control=Recorder(cancel_at).make(DelineationControl))
+    with pytest.raises(LandcoverCancelledError):
+        _delineate(case, control=Recorder(cancel_at).make(LandcoverControl))
     assert list(case["out"].iterdir()) == []
 
 
@@ -208,3 +206,152 @@ def test_double_unite_morcelee_refusee(case, monkeypatch):
     with pytest.raises(RuntimeError, match="seul tenant"):
         _delineate(case)
     assert list(case["out"].iterdir()) == []
+
+
+# --- NDVI moyen par unité ------------------------------------------------------------------
+def test_real_ndvi_moyen_par_unite(tmp_path):
+    from test_landcover_persist import GRID, _full_aoi, _wkt
+
+    from cynogis.core.landcover import PreparationConfig
+    from cynogis.landcover_processing import persist
+    from cynogis.landcover_processing.prepare import prepare_native_inputs
+
+    height = width = 30
+    rgb = _texture(height, width)
+    nir = np.where(np.arange(height)[:, None] < 15, 220, 40).astype(np.uint8).repeat(width, 1)
+    source = tmp_path / "irc.tif"
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), width, height, 4, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_wkt())
+        for index, band in enumerate((rgb[..., 0], rgb[..., 1], rgb[..., 2], nir)):
+            dataset.GetRasterBand(index + 1).WriteArray(band)
+    finally:
+        dataset.Close()
+    for name in ("preparations", "segmentations", "features", "delineations"):
+        (tmp_path / name).mkdir()
+    prep = Path(prepare_native_inputs(
+        raster_path=source, aoi_wkb=_full_aoi(height, width), aoi_crs_wkt=_wkt(),
+        rgb_bands=[1, 2, 3], nir_band=4, output_parent=tmp_path / "preparations",
+        config=PreparationConfig(validity_policy="respect_source_masks"),
+        source_label="ortho de test", acquisition_date="2022-06-30",
+    )["output_directory"])
+    seg = Path(persist.persist_segmentation(
+        preparation_directory=prep, output_parent=tmp_path / "segmentations")["output_directory"])
+    case = {"prep": prep, "seg": seg, "out": tmp_path / "features"}
+    case["feat"] = Path(_run_features(case)["output_directory"])
+    case["out"] = tmp_path / "delineations"
+
+    report = _delineate(case)
+    run = Path(report["output_directory"])
+    assert report["ndvi"]["field"] == "ndvi_mean"
+    assert report["ndvi"]["units_without_ndvi"] == 0
+    assert "nir" in report["inputs_sha256"]
+    # Traçabilité : champs de preparation.json recopiés, millésime dans la provenance.
+    prep_trace = json.loads((prep / "preparation.json").read_text(encoding="utf-8")
+                            )["traceability"]
+    assert prep_trace["ortho"]["method"] == "sha256"
+    assert prep_trace["acquisition_date"] == "2022-06-30"
+    saved = json.loads((run / "delineation.json").read_text(encoding="utf-8"))
+    for key in ("ortho", "source_label", "acquisition_date"):
+        assert saved["traceability"][key] == prep_trace[key]
+    assert saved["traceability"]["plugin_version"]
+    assert "scipy" in saved["versions"] and "numpy" in saved["versions"]
+
+    regions = _band(run / "regions.tif")
+    red = rgb[..., 0].astype(float)
+    pixel_ndvi = (nir - red) / (nir + red)
+    dataset = ogr.Open(str(run / "delineation.gpkg"))
+    try:
+        layer = dataset.GetLayerByName(delineate.LAYER_NAME)
+        values = {f.GetField("unit_id"): f.GetField("ndvi_mean") for f in layer}
+        layer.ResetReading()
+        assert all(f.GetField("provenance").endswith("ortho millésime 2022") for f in layer)
+    finally:
+        dataset = None
+    assert len(values) == report["diagnostics"]["units"]
+    for unit, value in values.items():
+        assert value == pytest.approx(pixel_ndvi[regions == unit].mean())
+        assert -1 <= value <= 1
+
+
+def test_real_sans_pir_pas_de_ndvi(case):
+    report = _delineate(case)
+    assert report["ndvi"] is None
+    dataset = ogr.Open(str(Path(report["output_directory"]) / "delineation.gpkg"))
+    try:
+        layer = dataset.GetLayerByName(delineate.LAYER_NAME)
+        assert layer.GetLayerDefn().GetFieldIndex("ndvi_mean") == -1
+    finally:
+        dataset = None
+
+
+# --- Classification proposée --------------------------------------------------------------
+def _fields(run):
+    dataset = ogr.Open(str(run / "delineation.gpkg"))
+    try:
+        layer = dataset.GetLayerByName(delineate.LAYER_NAME)
+        names = [layer.GetLayerDefn().GetFieldDefn(i).GetName()
+                 for i in range(layer.GetLayerDefn().GetFieldCount())]
+        rows = [{name: f.GetField(name) for name in names} for f in layer]
+        return names, rows
+    finally:
+        dataset = None
+
+
+def test_real_classification_proposee(case):
+    from cynogis.core.landscape import BY_CODE, GROUPS
+
+    report = _delineate(case)
+    names, rows = _fields(Path(report["output_directory"]))
+    assert {"pays_code", "pays_lib", "pays_grp", "pays_detail", "score", "statut",
+            "regle", "provenance", "brightness", "exg", "saturation", "texture"} <= set(names)
+    classification = report["classification"]
+    assert classification["rules"]["name"] == "grands_postes"
+    assert report["scope"] == "classified_delineation"
+    validity = report["validity"]
+    assert classification["status"] == validity["unit_status"]
+    assert validity["parameters"]["pixel_size_m"] == report["pixel_size_m"]
+    assert validity["parameters"]["smoothing_m"] is not None     # lu dans segmentation.json
+    assert validity["in_domain"] == (not validity["gaps"])
+    saved = json.loads((Path(report["output_directory"]) / "delineation.json").read_text(
+        encoding="utf-8"))
+    assert saved["validity"] == validity
+    assert saved["traceability"]["acquisition_date"] is None          # millésime non fourni
+    assert len(classification["rules"]["sha256"]) == 64
+    for row in rows:
+        item = BY_CODE[row["pays_code"]]
+        assert row["pays_lib"] == item.label and row["pays_grp"] == GROUPS[item.group]
+        expected = "proposé" if row["regle"] is None else report["validity"]["unit_status"]
+        assert row["statut"] == expected and row["pays_detail"] is None
+        assert "expérimental" in row["provenance"]
+        assert row["provenance"].endswith("ortho millésime inconnu")
+        if row["pays_code"] == "0":
+            assert row["score"] is None and row["regle"] is None
+        else:
+            assert 0 <= row["score"] <= 1 and row["regle"]
+    by_code = classification["by_code"]
+    assert sum(v["units"] for v in by_code.values()) == len(rows)
+    assert sum(v["area_plan_m2"] for v in by_code.values()) == pytest.approx(
+        report["diagnostics"]["analysis_area_m2"])
+
+
+def test_real_regles_personnalisees(case, tmp_path):
+    rules = tmp_path / "regles.json"
+    rules.write_text(json.dumps({
+        "schema_version": 1, "name": "tout_artificialise", "version": "2", "status": "essai",
+        "default_code": "0", "scales": {"brightness": 50},
+        "validity": {"calibration_area": "essai", "pixel_size_m": {"min": 0, "max": 100},
+                     "target_segment_area_m2": {"min": 0, "max": 1e9},
+                     "smoothing_m": {"min": 0, "max": 20},
+                     "color_distance_max": {"min": 0, "max": 442},
+                     "min_mapping_area_m2": {"min": 0, "max": 1e9},
+                     "crs": ["EPSG:2975", "EPSG:4471"]},
+        "rules": [{"id": "tout", "code": "1", "all": [{"feature": "brightness", "min": 0}]}],
+    }), encoding="utf-8")
+    report = _delineate(case, rules_path=rules)
+    _, rows = _fields(Path(report["output_directory"]))
+    assert {row["pays_code"] for row in rows} == {"1"}
+    assert {row["regle"] for row in rows} == {"tout"}
+    assert report["classification"]["rules"]["file"] == str(rules)
+    assert list(report["classification"]["by_code"]) == ["1"]

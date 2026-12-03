@@ -158,8 +158,11 @@ def segment_rgb(
         raise ValueError("Le nombre théorique de segments est hors limites.")
     requested = max(1, min(valid_pixels, math.ceil(estimate)))
     if requested > MAX_REQUESTED_SEGMENTS:
+        minimum = math.ceil(analysis_area / MAX_REQUESTED_SEGMENTS * 100) / 100
         raise ValueError(
-            "Plus de 10 000 graines demandées : augmenter la surface cible."
+            f"Plus de 10 000 graines demandées ({analysis_area / 10_000:.2f} ha à "
+            f"analyser) : augmenter la surface cible à au moins {minimum:g} m² "
+            "(target_segment_area_m2)."
         )
 
     from skimage.measure import label

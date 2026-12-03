@@ -6,10 +6,8 @@ import pytest
 
 from cynogis.core.landcover import PreparationConfig
 from cynogis.core.landcover_execution import (
-    PreparationCancelledError,
-    PreparationControl,
-    SegmentationCancelledError,
-    SegmentationControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 
 np = pytest.importorskip("numpy")
@@ -213,7 +211,7 @@ def test_multipolygon(sample):
 @pytest.mark.parametrize(
     ("bounds", "message"),
     [
-        ((342000, 7642398, 342002, 7642400), "aucun pixel"),
+        ((342000, 7642398, 342002, 7642400), "ne recouvre pas"),
         ((341000, 7642399.5, 341000.5, 7642400), "aucun pixel analysable"),
     ],
 )
@@ -235,6 +233,175 @@ def test_pixel_limit_is_enforced(sample):
     )
     with pytest.raises(ValueError, match="max_pixels"):
         _run(sample, config=config)
+
+
+def test_four_band_orthophoto_uses_declared_rgb_bands(tmp_path):
+    # Orthophoto RGB + PIR : la bande 4 est ignorée, l'ordre RGB est respecté.
+    source = tmp_path / "rgbi.tif"
+    output = tmp_path / "outputs"
+    output.mkdir()
+    values = np.stack([np.full((4, 4), v, np.uint8) for v in (10, 20, 30, 200)])
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), 4, 4, 4, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_crs())
+        for index in range(4):
+            dataset.GetRasterBand(index + 1).WriteArray(values[index])
+    finally:
+        dataset.Close()
+
+    report = _run(
+        {"source": source, "output": output,
+         "wkb": _wkb(_rectangle(341000, 7642398, 341002, 7642400))},
+        rgb_bands=[3, 2, 1],
+    )
+
+    image = _read(Path(report["output_directory"]) / "image_rgb.tif")
+    np.testing.assert_array_equal(image, values[[2, 1, 0]])
+    assert [b["band"] for b in report["source"]["bands"]] == [3, 2, 1]
+
+
+def _rgbi(tmp_path):
+    """Orthophoto RGB + PIR 4x4 ; pixel (0, 3) NoData sur la bande PIR seule."""
+    source = tmp_path / "rgbi.tif"
+    output = tmp_path / "outputs"
+    output.mkdir()
+    values = np.stack([np.full((4, 4), v, np.uint8) for v in (10, 20, 30, 200)])
+    values[3, 0, 3] = 0
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), 4, 4, 4, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_crs())
+        for index in range(4):
+            dataset.GetRasterBand(index + 1).WriteArray(values[index])
+        dataset.GetRasterBand(4).SetNoDataValue(0)
+    finally:
+        dataset.Close()
+    sample = {"source": source, "output": output,
+              "wkb": _wkb(_rectangle(341000, 7642398, 341002, 7642400))}
+    return sample, values
+
+
+def test_nir_band_is_exported_with_common_validity(tmp_path):
+    sample, values = _rgbi(tmp_path)
+    report = _run(sample, nir_band=4)
+    run = Path(report["output_directory"])
+
+    assert "image_nir.tif" in report["files"]
+    assert report["source"]["nir_band"] == 4
+    np.testing.assert_array_equal(_read(run / "image_nir.tif"), values[3])
+    np.testing.assert_array_equal(_read(run / "image_rgb.tif"), values[:3])
+
+    expected = np.ones((4, 4), dtype=bool)
+    expected[0, 3] = False                    # NoData PIR : exclu partout
+    np.testing.assert_array_equal(_read(run / "validity_mask.tif"), expected)
+    dataset = gdal.Open(str(run / "image_nir.tif"))
+    try:
+        band = dataset.GetRasterBand(1)
+        assert band.GetNoDataValue() is None
+        assert band.GetMaskFlags() & gdal.GMF_PER_DATASET
+        np.testing.assert_array_equal(band.GetMaskBand().ReadAsArray() != 0, expected)
+    finally:
+        dataset.Close()
+    assert report["counts"]["analysis_pixels"] == 15
+
+
+def test_without_nir_band_no_nir_output(tmp_path):
+    sample, _ = _rgbi(tmp_path)
+    report = _run(sample)
+    assert "image_nir.tif" not in report["files"]
+    assert report["counts"]["analysis_pixels"] == 16    # masque PIR ignoré
+
+
+def test_nir_band_among_rgb_is_rejected(tmp_path):
+    sample, _ = _rgbi(tmp_path)
+    with pytest.raises(ValueError, match="distinct"):
+        _run(sample, nir_band=3)
+    assert list(sample["output"].iterdir()) == []
+
+
+def test_working_resolution_block_mean(sample):
+    # 4x4 à 0,5 m → 2x2 à 1 m. NoData 255 : (0,0) bande 1 ; (1,1) toutes bandes.
+    config = PreparationConfig(validity_policy="respect_source_masks",
+                               working_resolution_m=1.0)
+    report = _run(sample, config=config)
+    run = Path(report["output_directory"])
+
+    assert report["grid"]["width"] == report["grid"]["height"] == 2
+    assert report["grid"]["geotransform"] == [341000.0, 1.0, 0.0, 7642400.0, 0.0, -1.0]
+    assert report["source_window"]["resampling_factor"] == 2
+    assert report["configuration"]["working_resolution_m"] == 1.0
+    image = _read(run / "image_rgb.tif")
+    # Bloc haut-gauche : pixels (0,0) et (1,1) invalides, 2 valides sur 4 → valide ;
+    # moyenne des seuls valides : bandes 10/20/30 constantes.
+    np.testing.assert_array_equal(image[:, 0, 0], [10, 20, 30])
+    # Bloc bas-droite : bande 3 vaut 0 en (2,2) → moyenne (0+30+30+30)/4 = 22,5 → 22.
+    np.testing.assert_array_equal(image[:, 1, 1], [10, 20, 22])
+    np.testing.assert_array_equal(_read(run / "validity_mask.tif"), np.ones((2, 2)))
+    assert report["counts"]["total_pixels"] == 4
+
+
+def test_working_resolution_not_multiple_is_rejected(sample):
+    config = PreparationConfig(validity_policy="respect_source_masks",
+                               working_resolution_m=0.7)
+    with pytest.raises(ValueError, match="multiple entier"):
+        _run(sample, config=config)
+    assert list(sample["output"].iterdir()) == []
+
+
+def test_working_resolution_limit_and_partial_block(sample):
+    # Facteur 3 sur 4x4 : blocs [0,3) et [3,6) ; le second déborde (1 colonne native).
+    config = PreparationConfig(validity_policy="respect_source_masks",
+                               working_resolution_m=1.5, max_pixels=4)
+    report = _run(sample, config=config)
+    assert (report["grid"]["width"], report["grid"]["height"]) == (2, 2)
+    validity = _read(Path(report["output_directory"]) / "validity_mask.tif")
+    # Blocs de bord : 3 ou 1 pixels natifs réels sur 9 → moins de 50 % → invalides.
+    assert validity.tolist() == [[1, 0], [0, 0]]
+    too_small = PreparationConfig(validity_policy="respect_source_masks",
+                                  working_resolution_m=1.5, max_pixels=3)
+    with pytest.raises(ValueError, match="max_pixels"):
+        _run(sample, config=too_small)
+
+
+def test_two_band_raster_is_rejected(tmp_path):
+    source = tmp_path / "two.tif"
+    output = tmp_path / "outputs"
+    output.mkdir()
+    dataset = gdal.GetDriverByName("GTiff").Create(str(source), 4, 4, 2, gdal.GDT_Byte)
+    try:
+        dataset.SetGeoTransform(GRID)
+        dataset.SetProjection(_crs())
+    finally:
+        dataset.Close()
+    with pytest.raises(ValueError, match="au moins trois bandes"):
+        _run({"source": source, "output": output,
+              "wkb": _wkb(_rectangle(341000, 7642398, 341002, 7642400))})
+
+
+def test_only_aoi_window_is_read_and_limited(sample):
+    # Raster 4x4 (16 px) au-delà de max_pixels=4 ; le périmètre ne couvre que
+    # les pixels (lignes 2-3, colonnes 1-2) : seule cette fenêtre est lue.
+    config = PreparationConfig(validity_policy="respect_source_masks", max_pixels=4)
+    report = _run(
+        sample,
+        config=config,
+        aoi_wkb=_wkb(_rectangle(341000.5, 7642398, 341001.5, 7642399)),
+    )
+    run = Path(report["output_directory"])
+
+    assert report["source_window"] == {
+        "xoff": 1, "yoff": 2, "width": 2, "height": 2,
+        "source_width": 4, "source_height": 4,
+        "resampling_factor": 1, "resampling": None,
+    }
+    assert report["grid"]["geotransform"] == [341000.5, 0.5, 0.0, 7642399.0, 0.0, -0.5]
+    np.testing.assert_array_equal(
+        _read(run / "image_rgb.tif"), sample["values"][:, 2:4, 1:3]
+    )
+    # Pixel (2, 2) : bleu = 0, valide ; aucune valeur 255 dans la fenêtre.
+    assert report["counts"]["total_pixels"] == 4
+    assert report["counts"]["analysis_pixels"] == 4
 
 
 def test_rotated_grid_is_rejected(sample):
@@ -283,7 +450,7 @@ def test_preparation_reports_progress(sample):
 
     report = _run(
         sample,
-        control=PreparationControl(on_progress=received.append),
+        control=LandcoverControl(on_progress=received.append),
     )
 
     assert received == [
@@ -325,12 +492,12 @@ def test_cancellation_cleans_own_outputs(sample, cancel_at):
         if value >= cancel_at:
             cancelled.set()
 
-    control = PreparationControl(
+    control = LandcoverControl(
         on_progress=progress,
         is_cancelled=cancelled.is_set,
     )
 
-    with pytest.raises(PreparationCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run(sample, control=control)
 
     assert received[-1] == float(cancel_at)
@@ -351,7 +518,7 @@ def test_progress_error_also_cleans_outputs(sample):
     with pytest.raises(RuntimeError, match="Notification impossible"):
         _run(
             sample,
-            control=PreparationControl(on_progress=progress),
+            control=LandcoverControl(on_progress=progress),
         )
 
     assert sentinel.read_text(encoding="utf-8") == "conserver"
@@ -362,10 +529,10 @@ def test_already_cancelled_preparation_creates_no_output(sample):
     cancelled = Event()
     cancelled.set()
 
-    with pytest.raises(PreparationCancelledError):
+    with pytest.raises(LandcoverCancelledError):
         _run(
             sample,
-            control=PreparationControl(
+            control=LandcoverControl(
                 is_cancelled=cancelled.is_set,
             ),
         )
@@ -391,7 +558,7 @@ def test_cleanup_failure_after_cancellation_is_reported(sample, monkeypatch):
     def failing_cleanup(_path):
         raise PermissionError("Suppression bloquée pour le test")
 
-    control = PreparationControl(
+    control = LandcoverControl(
         on_progress=progress,
         is_cancelled=cancelled.is_set,
     )
@@ -408,7 +575,7 @@ def test_cleanup_failure_after_cancellation_is_reported(sample, monkeypatch):
 
         assert isinstance(
             caught.value.__cause__,
-            PreparationCancelledError,
+            LandcoverCancelledError,
         )
 
         residual_directories = [
@@ -434,14 +601,23 @@ def test_cleanup_failure_after_cancellation_is_reported(sample, monkeypatch):
                 real_rmtree(path)
 
 
-class _DerivedControl(PreparationControl):
-    """Sous-classe quelconque : refusée comme SegmentationControl."""
+class _DuckControl:
+    """Imite l'interface sans être un LandcoverControl : refusé avant toute lecture."""
+
+    def __init__(self, received, cancelled):
+        self.received, self.cancelled = received, cancelled
+
+    def checkpoint(self, value):
+        self.received.append(value)
+
+    def check_cancelled(self):
+        if self.cancelled:
+            raise LandcoverCancelledError("ne doit pas être levée")
 
 
 @pytest.mark.parametrize("already_cancelled", [False, True])
-@pytest.mark.parametrize("control_type", [SegmentationControl, _DerivedControl])
 def test_control_of_another_type_is_refused_before_reading(
-    sample, monkeypatch, control_type, already_cancelled
+    sample, monkeypatch, already_cancelled
 ):
     received = []
     original_source = sample["source"].read_bytes()
@@ -450,18 +626,12 @@ def test_control_of_another_type_is_refused_before_reading(
         raise AssertionError("aucune lecture attendue")
 
     monkeypatch.setattr(preparation, "_read_source", forbidden_read)
-    control = control_type(
-        on_progress=received.append,
-        is_cancelled=lambda: already_cancelled,
-    )
 
-    with pytest.raises(ValueError, match="PreparationControl") as caught:
-        _run(sample, control=control)
+    with pytest.raises(ValueError, match="LandcoverControl") as caught:
+        _run(sample, control=_DuckControl(received, already_cancelled))
 
-    # Refus de type, jamais converti en annulation de l'un ou l'autre type.
-    assert not isinstance(
-        caught.value, (PreparationCancelledError, SegmentationCancelledError)
-    )
+    # Refus de type, jamais converti en annulation.
+    assert not isinstance(caught.value, LandcoverCancelledError)
     assert received == []
     assert list(sample["output"].iterdir()) == []
     assert sample["source"].read_bytes() == original_source

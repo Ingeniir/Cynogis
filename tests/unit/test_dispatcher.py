@@ -73,6 +73,18 @@ def test_destroy_with_confirmation(tmp_path):
     assert d.dispatch(_req("supprimer")).ok
 
 
+def test_confirmation_refusing_with_tool_error_keeps_its_code(tmp_path):
+    """Un detail provider qui lève une ToolError refuse l'appel avant toute boîte de
+    dialogue : le code métier remonte (pas PERMISSION_DENIED) et rien n'est exécuté."""
+    def confirm(spec, params):
+        raise ToolError(ErrorCode.INVALID_PARAMS, "critère refusé")
+
+    d, audit = make(tmp_path, confirm=confirm)
+    resp = d.dispatch(_req("supprimer"))
+    assert resp.error["code"] == "INVALID_PARAMS" and resp.data is None
+    assert audit.recent(1)[0]["error_code"] == "INVALID_PARAMS"
+
+
 def test_max_level_blocks(tmp_path):
     d, _ = make(tmp_path, confirm=lambda s, p: True, max_level=Level.CREATE)
     assert d.dispatch(_req("supprimer")).error["code"] == "PERMISSION_DENIED"

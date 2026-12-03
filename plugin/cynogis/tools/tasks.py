@@ -46,18 +46,13 @@ from ..core.jobs import (
     Done,
     Fetch,
     LandcoverStep,
-    PrepareLandcover,
-    SegmentLandcover,
 )
 from .landcover_guard import acquire_landcover_guard
-from .landcover_segmentation_tasks import LandcoverSegmentationTask
 from .landcover_step_tasks import LandcoverStepTask
-from .landcover_tasks import LandcoverPreparationTask
-
-ObiaTask = LandcoverPreparationTask | LandcoverSegmentationTask | LandcoverStepTask
-_OBIA_TASKS = (LandcoverPreparationTask, LandcoverSegmentationTask, LandcoverStepTask)
 
 PUMP_INTERVAL_S = 0.1  # repli synchrone : repeindre l'interface au plus toutes les 100 ms
+# Étape OBIA encore en file d'attente au-delà : échec propre du job (verrou relâché).
+QUEUED_TIMEOUT_S = 60.0
 logger = logging.getLogger("cynogis.tasks")
 _NO_ERROR = getattr(QgsBlockingNetworkRequest, "ErrorCode", QgsBlockingNetworkRequest).NoError
 
@@ -76,31 +71,31 @@ class ProcessingExecutor:
         # La tâche garde des pointeurs vers context et feedback : les garder en vie jusqu'à
         # executed, même après une annulation.
         self._active: set[
-            _Handle | _FetchTask | ObiaTask
+            _Handle | _FetchTask | LandcoverStepTask
         ] = set()
 
     def start(
         self,
         step: AlgCall | Fetch | LandcoverStep,
         done: Done,
-    ) -> _Handle | _FetchTask | ObiaTask:
+    ) -> _Handle | _FetchTask | LandcoverStepTask:
+        # Rappel différé : l'étape suivante ne doit pas être ajoutée au QgsTaskManager
+        # depuis finished(). Juste après finished(), cleanupAndDeleteTask() appelle
+        # tryTake() avec le QRunnable de la tâche finie, déjà détruit (autoDelete) : si
+        # le nouveau QRunnable a reçu la même adresse et attend encore dans la file du
+        # pool, il en est retiré et détruit ; la tâche reste Queued pour toujours.
+        done = _deferred(done)
         if isinstance(step, LANDCOVER_STEPS):
             release_guard = acquire_landcover_guard()
 
             def forget(
-                completed: ObiaTask,
+                completed: LandcoverStepTask,
             ) -> None:
                 self._active.discard(completed)
                 release_guard()
 
-            obia_task: ObiaTask
             try:
-                if isinstance(step, PrepareLandcover):
-                    obia_task = LandcoverPreparationTask(step, done, forget)
-                elif isinstance(step, SegmentLandcover):
-                    obia_task = LandcoverSegmentationTask(step, done, forget)
-                else:
-                    obia_task = LandcoverStepTask(step, done, forget)
+                obia_task = LandcoverStepTask(step, done, forget)
             except Exception:
                 release_guard()
                 raise
@@ -115,6 +110,8 @@ class ProcessingExecutor:
                 release_guard()
                 raise
 
+            QTimer.singleShot(int(QUEUED_TIMEOUT_S * 1000),
+                              lambda: self._fail_if_queued(obia_task))
             return obia_task
 
         if isinstance(step, Fetch):
@@ -147,15 +144,9 @@ class ProcessingExecutor:
 
     def progress(
         self,
-        handle: (
-            _Handle
-            | _FetchTask
-            | LandcoverPreparationTask
-            | LandcoverSegmentationTask
-            | None
-        ),
+        handle: _Handle | _FetchTask | LandcoverStepTask | None,
     ) -> float:
-        if isinstance(handle, _OBIA_TASKS):
+        if isinstance(handle, LandcoverStepTask):
             return float(handle.progress())
         return float(handle.feedback.progress()) if handle is not None else 0.0
 
@@ -164,21 +155,33 @@ class ProcessingExecutor:
 
     def cancel(
         self,
-        handle: (
-            _Handle
-            | _FetchTask
-            | LandcoverPreparationTask
-            | LandcoverSegmentationTask
-            | None
-        ),
+        handle: _Handle | _FetchTask | LandcoverStepTask | None,
     ) -> None:
-        if isinstance(handle, _OBIA_TASKS):
+        if isinstance(handle, LandcoverStepTask):
             # Le callback reste raccordé jusqu'à la terminaison effective.
             handle.cancel()
             return
         if handle is not None and not handle.cancelled:
             handle.cancelled = True
             handle.feedback.cancel()  # la tâche s'arrête et se termine en échec
+
+    def _fail_if_queued(self, task: LandcoverStepTask) -> None:
+        """Garde-fou : une étape jamais démarrée échoue au lieu de bloquer le job.
+
+        cancel() d'une tâche Queued la termine aussitôt ; finished() relâche le verrou
+        OBIA et remet l'erreur ci-dessous au job (échec, pas annulation).
+        """
+        # Absente du suivi : déjà terminée (l'objet C++ a pu être détruit).
+        if task not in self._active or task.status() != QgsTask.TaskStatus.Queued:
+            return
+        logger.error("%s : toujours en file d'attente après %.0f s, abandon",
+                     task.step.label, QUEUED_TIMEOUT_S)
+        task.error = ToolError(
+            ErrorCode.PROCESSING_FAILED,
+            f"{task.step.label} : tâche jamais démarrée par QGIS après "
+            f"{QUEUED_TIMEOUT_S:.0f} s (file d'attente des tâches bloquée ou saturée).",
+            {"queued_timeout_s": QUEUED_TIMEOUT_S})
+        task.cancel()
 
     # --- Fin d'étape (thread principal) ----------------------------------------------------
     def _run_here(self, handle: _Handle) -> None:
@@ -219,6 +222,13 @@ class ProcessingExecutor:
                 {"log": handle.feedback.textLog()[-2000:]}))
             return
         handle.done(dict(results) if taken else _take_layers(handle.context, results), None)
+
+
+def _deferred(done: Done) -> Done:
+    """Remet le résultat au job au prochain tour de la boucle d'événements."""
+    def deliver(value: Any, error: BaseException | None) -> None:
+        QTimer.singleShot(0, lambda: done(value, error))
+    return deliver
 
 
 def _take_layers(context: QgsProcessingContext, results: dict[str, Any]) -> dict[str, Any]:

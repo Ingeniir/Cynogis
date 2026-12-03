@@ -70,6 +70,12 @@ class PrepareLandcover:
     output_parent: Path
     config: PreparationConfig
     label: str = "Préparation des entrées OBIA"
+    nir_band: int | None = None
+    source_label: str | None = None
+    acquisition_date: str | None = None
+    # Surface du périmètre mesurée par l'outil (ellipsoïdale) et sa méthode.
+    aoi_area_m2: float | None = None
+    aoi_area_method: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,10 +136,13 @@ class DelineateLandcover:
     output_parent: Path
     config: DelineationConfig
     label: str = "Délimitation des unités OBIA"
+    rules_path: Path | None = None   # None : règles de classification livrées
 
     def __post_init__(self) -> None:
         _absolute_paths(self, ("preparation_directory", "segmentation_directory",
                                "features_directory", "output_parent"))
+        if self.rules_path is not None:
+            _absolute_paths(self, ("rules_path",))
         if type(self.config) is not DelineationConfig:
             raise ValueError("config doit être une DelineationConfig exacte.")
 

@@ -11,10 +11,8 @@ from cynogis.core.jobs import (
 from cynogis.core.landcover import DelineationConfig
 from cynogis.core.landcover_execution import (
     LANDCOVER_CANCELLED,
-    DelineationCancelledError,
-    DelineationControl,
-    FeatureExtractionCancelledError,
-    FeatureExtractionControl,
+    LandcoverCancelledError,
+    LandcoverControl,
 )
 
 ABS = Path(__file__).resolve().parent
@@ -46,8 +44,8 @@ def test_etapes_chemins_absolus():
 
 
 @pytest.mark.parametrize(("control", "error"), [
-    (FeatureExtractionControl, FeatureExtractionCancelledError),
-    (DelineationControl, DelineationCancelledError),
+    (LandcoverControl, LandcoverCancelledError),
+    (LandcoverControl, LandcoverCancelledError),
 ])
 def test_annulation_specifique(control, error):
     received = []
@@ -55,3 +53,33 @@ def test_annulation_specifique(control, error):
         control(on_progress=received.append, is_cancelled=lambda: bool(received)).checkpoint(5)
     assert received == [5.0]
     assert error in LANDCOVER_CANCELLED
+
+
+def test_unit_ndvi_means():
+    np = pytest.importorskip("numpy")
+    from cynogis.landcover_processing.delineate import unit_ndvi_means
+
+    regions = np.array([[1, 1, 2], [0, 2, 3]], dtype=np.uint32)
+    red = np.array([[10, 30, 0], [99, 50, 0]], dtype=np.uint8)
+    nir = np.array([[30, 10, 0], [99, 150, 0]], dtype=np.uint8)
+    means, undefined = unit_ndvi_means(red, nir, regions, 3)
+
+    # Unité 1 : (0.5 + -0.5) / 2 ; unité 2 : pixel (0, 2) indéfini, reste 0.5 ;
+    # unité 3 : seul pixel indéfini ; pixel hors analyse (99, 99) ignoré.
+    assert means == [0.0, 0.5, None]
+    assert undefined == 2
+    # uint8 : pas de débordement sur nir + red > 255.
+    big, _ = unit_ndvi_means(np.full((1, 1), 200, np.uint8), np.full((1, 1), 250, np.uint8),
+                             np.ones((1, 1), np.uint32), 1)
+    assert big == [pytest.approx(50 / 450)]
+
+
+def test_doctests_des_caracteristiques_d_objets():
+    """Les exemples de la docstring de object_features.py sont exécutés et justes."""
+    pytest.importorskip("numpy")
+    import doctest
+
+    from cynogis.landcover_processing import object_features
+
+    result = doctest.testmod(object_features)
+    assert result.attempted > 0 and result.failed == 0, result

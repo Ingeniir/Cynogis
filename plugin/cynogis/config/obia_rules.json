@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "name": "grands_postes",
+  "version": "3",
+  "status": "expérimental : seuils calés sur Saint-Pierre (extrait 0,5 m et zone de 64 ha à 1 m, RGB), à valider sur d'autres secteurs",
+  "date": "2026-12-03",
+  "description": "Classification déterministe des unités OBIA en grands postes de la nomenclature. Règles évaluées dans l'ordre, la première satisfaite l'emporte. Règles « _pir » : seulement si la préparation a une bande PIR ; règles « _rgb » : repli sans PIR. Aucune règle : 0 Indéterminé. Les zones humides (4) ne sont jamais proposées, ni l'eau (5) sans bande PIR : ombres et eau se confondent en RGB. « bati_mixte_rgb » : mosaïque de toits et de jardins (forte texture, couleurs peu saturées, peu de vert). La texture baisse quand la résolution de travail augmente (moyenne par blocs) : seuils de texture choisis pour 0,5 et 1 m ; au-delà, recaler. v2 (2026-11-27) : boisé sombre et ombragé des ravines (texture ≥ 14 au lieu de 20, luminosité ≤ 77 au lieu de 80, pour ne pas prendre la canne sombre) ; bâti mixte à 1 m (texture ≥ 28 au lieu de 38, excès de vert ≤ 0,08). v3 (2026-12-03) : texture d'une unité = écart-type intra-objet sqrt(Σ n_i·s_i² / N), sans l'écart entre moyennes des objets ; seuils recalés sur la même zone (boisé RGB texture ≥ 12 au lieu de 14, bâti mixte ≥ 22 au lieu de 28 : 1 unité, 0,08 ha, change par rapport à v2 à 1 m, aucune à 0,5 m) ; règles PIR non recalées faute d'image PIR de calage. « validity » : domaine du calage ; hors domaine, les classes sont « proposé_hors_domaine ». Sensibilité radiométrique mesurée sur le calage (gain global RVB simulé, 431 unités, 73 ha) : x0,9 → 15,9 % de la surface change de classe (canne → boisé surtout), x1,1 → 5,6 %, x1,2 → 7,2 % (boisé → canne) ; cause : seuils absolus de luminosité (boisé ≤ 77, agricole ≥ 74), la texture ne joue que pour 0,3 % au plus. VARI et GLI écartés comme substituts de la luminosité (−13 à −17 points d'accord surfacique, ils ne séparent pas boisé sombre et canne claire). Taille cible SLIC (100 m²) ajoutée au domaine : l'échelle des objets agit sur la texture et la fusion. « vintage_check » : SCR où le millésime de l'ortho est comparé à un événement (Mayotte, cyclone Chido). « radiometry_warning_only » : luminosité médiane de calage pondérée par la surface, écart au-delà de la tolérance = avertissement seul.",
+  "default_code": "0",
+  "validity": {
+    "calibration_area": "Saint-Pierre, La Réunion (zone de 64 ha à 1 m et extrait à 0,5 m, ortho IGN RGB)",
+    "pixel_size_m": {"min": 0.5, "max": 1.0},
+    "target_segment_area_m2": {"min": 100, "max": 100},
+    "smoothing_m": {"min": 2.0, "max": 2.0},
+    "color_distance_max": {"min": 15, "max": 15},
+    "min_mapping_area_m2": {"min": 500, "max": 500},
+    "crs": ["EPSG:2975"],
+    "vintage_check": {
+      "crs": ["EPSG:4471"],
+      "event": "cyclone Chido",
+      "event_date": "2024-12-14"
+    },
+    "radiometry_warning_only": {
+      "note": "Avertissement seul, jamais « proposé_hors_domaine » : la luminosité médiane d'un périmètre dépend aussi de sa composition.",
+      "brightness_median_by_pixel_size_m": {"0.5": 85.86, "1.0": 94.17},
+      "tolerance": 0.05,
+      "gain_sensitivity": "au calage, un gain global de 10 % fait changer de classe 6 à 16 % de la surface (canne ↔ boisé)"
+    }
+  },
+  "scales": {
+    "brightness": 50,
+    "exg": 0.1,
+    "blue_ratio": 0.05,
+    "saturation": 0.2,
+    "texture": 20,
+    "ndvi_mean": 0.2
+  },
+  "rules": [
+    {"id": "eau_pir", "code": "5",
+     "all": [{"feature": "ndvi_mean", "max": 0.0}, {"feature": "brightness", "max": 120}]},
+    {"id": "arbore_pir", "code": "3",
+     "all": [{"feature": "ndvi_mean", "min": 0.35}, {"feature": "texture", "min": 25}]},
+    {"id": "vegetation_basse_pir", "code": "2",
+     "all": [{"feature": "ndvi_mean", "min": 0.2}, {"feature": "texture", "max": 25}]},
+    {"id": "artificialise_pir", "code": "1",
+     "all": [{"feature": "ndvi_mean", "max": 0.12}, {"feature": "saturation", "max": 0.3},
+             {"feature": "brightness", "min": 90}]},
+    {"id": "arbore_rgb", "code": "3", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "exg", "min": 0.06}, {"feature": "brightness", "max": 77},
+             {"feature": "texture", "min": 12}]},
+    {"id": "agricole_rgb", "code": "2", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "exg", "min": 0.1}, {"feature": "brightness", "min": 74}]},
+    {"id": "artificialise_rgb", "code": "1", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "exg", "max": 0.03}, {"feature": "saturation", "max": 0.25},
+             {"feature": "brightness", "min": 110}]},
+    {"id": "bati_mixte_rgb", "code": "1", "only_without": ["ndvi_mean"],
+     "all": [{"feature": "texture", "min": 22}, {"feature": "saturation", "max": 0.26},
+             {"feature": "exg", "max": 0.08}, {"feature": "brightness", "min": 85}]}
+  ]
+}

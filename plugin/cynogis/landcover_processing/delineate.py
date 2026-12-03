@@ -10,6 +10,11 @@ delineation.json, publié en dernier comme marqueur de succès.
 Les unités sont des zones homogènes en couleur, pas des classes d'occupation du sol.
 Surface : comptage de pixels fois surface d'un pixel, dans le SCR projeté de la grille
 (surface plane projetée 2D) ; égale à l'aire des polygones produits.
+
+NDVI : si la préparation contient image_nir.tif, champ ndvi_mean par unité = moyenne
+des NDVI pixel (PIR - R) / (PIR + R) calculés sur les valeurs brutes 8 bits de
+l'orthophoto (pas des réflectances) : indicateur relatif, comparable au sein d'une
+même image seulement.
 """
 from __future__ import annotations
 
@@ -21,13 +26,20 @@ from pathlib import Path
 from typing import Any
 
 from ..core.landcover import DelineationConfig
-from ..core.landcover_execution import DelineationControl
+from ..core.landcover_classify import check_validity, classify, load_rules, unit_features
+from ..core.landcover_execution import LandcoverControl, landcover_control
+from ..core.landcover_simplify import node_grid_rings
+from ..core.landcover_trace import library_versions, traceability, unit_provenance
+from ..core.landscape import BY_CODE, GROUPS
 from .merge import merge_segments
 from .persist_features import _directory, _schema
 from .persist_features import _snapshot as _source_snapshot
 
 _FEATURE_FILES = ("objects.npy", "edges.npy", "features.json")
 LAYER_NAME = "units"
+# Champs de classe (pays_* : mêmes noms que classify_landscape) ; score entre les deux.
+CLASS_TEXT_FIELDS = ("pays_code", "pays_lib", "pays_grp", "pays_detail",
+                     "statut", "regle", "provenance")
 
 
 def _snapshot(prep: Path, seg: Path, feat: Path) -> dict:
@@ -37,6 +49,18 @@ def _snapshot(prep: Path, seg: Path, feat: Path) -> dict:
         "sources": _source_snapshot(prep, seg),
         "features": {name: io._sha256(feat / name) for name in _FEATURE_FILES},
     }
+
+
+def _authority(crs_wkt: str) -> str | None:
+    """Code « EPSG:… » d'un SCR WKT, ou None s'il n'est pas identifiable."""
+    from osgeo import osr
+
+    reference = osr.SpatialReference()
+    if reference.ImportFromWkt(crs_wkt) != 0:
+        return None
+    reference.AutoIdentifyEPSG()
+    name, code = reference.GetAuthorityName(None), reference.GetAuthorityCode(None)
+    return f"{name}:{code}" if name == "EPSG" and code else None
 
 
 def _load_features(feat: Path, before: dict):
@@ -68,8 +92,34 @@ def _load_features(feat: Path, before: dict):
     return manifest, arrays[0], arrays[1]
 
 
-def _write_units(path: Path, regions, grid: dict, stats: dict) -> int:
-    """Vectorise regions dans un GeoPackage neuf ; renvoie le nombre de polygones."""
+def unit_ndvi_means(red, nir, regions, units: int):
+    """NDVI moyen de chaque unité 1..units : moyenne des NDVI pixel (nir - red) / (nir + red).
+
+    red, nir : tableaux (H, W) de valeurs brutes ; regions : (H, W) entiers, 0 hors analyse.
+    Pixels où nir + red = 0 exclus (NDVI indéfini). Retour : (liste de float ou None
+    par unité, nombre de pixels exclus).
+    """
+    import numpy as np
+
+    red = np.asarray(red, dtype=np.float64)
+    nir = np.asarray(nir, dtype=np.float64)
+    total = red + nir
+    inside = regions > 0
+    usable = inside & (total > 0)
+    ndvi = (nir[usable] - red[usable]) / total[usable]
+    sums = np.bincount(regions[usable], weights=ndvi, minlength=units + 1)[1:units + 1]
+    counts = np.bincount(regions[usable], minlength=units + 1)[1:units + 1]
+    means = [float(t / n) if n else None for t, n in zip(sums, counts, strict=True)]
+    return means, int(inside.sum() - usable.sum())
+
+
+def _write_units(path: Path, regions, grid: dict, fields: list[tuple[str, str]],
+                 rows: dict[int, dict]) -> int:
+    """Vectorise regions dans un GeoPackage neuf ; renvoie le nombre de polygones.
+
+    fields : (nom, "int" | "real" | "text") dans l'ordre des colonnes, unit_id en tête ;
+    rows : valeurs par unité (None = NULL).
+    """
     from osgeo import gdal, ogr, osr
 
     from . import persist as io
@@ -93,28 +143,39 @@ def _write_units(path: Path, regions, grid: dict, stats: dict) -> int:
         layer = output.CreateLayer(LAYER_NAME, reference, ogr.wkbPolygon)
         if layer is None:
             raise RuntimeError("Création de la couche des unités impossible.")
-        for name, kind in (("unit_id", ogr.OFTInteger64), ("pixel_count", ogr.OFTInteger64),
-                           ("area_plan_m2", ogr.OFTReal), ("segment_count", ogr.OFTInteger),
-                           ("red_mean", ogr.OFTReal), ("green_mean", ogr.OFTReal),
-                           ("blue_mean", ogr.OFTReal)):
-            io._check(layer.CreateField(ogr.FieldDefn(name, kind)), f"champ {name}")
+        kinds = {"int": ogr.OFTInteger64, "real": ogr.OFTReal, "text": ogr.OFTString}
+        for name, kind in fields:
+            io._check(layer.CreateField(ogr.FieldDefn(name, kinds[kind])), f"champ {name}")
         # La bande sert de masque : 0 (hors analyse) n'est pas vectorisé ; 4 voisins.
         io._check(gdal.Polygonize(band, band, layer, 0, [], callback=None), "vectorisation")
         band = None
 
+        # Polygonize ne garde que les sommets où la limite tourne : à une jonction en T,
+        # l'unité d'en face n'a pas le sommet et GEOS juge la couverture invalide. On
+        # réinsère ces sommets colinéaires (géométries et surfaces inchangées).
         layer.ResetReading()
-        fids = [feature.GetFID() for feature in layer]
+        fids, shapes = [], []
+        for feature in layer:
+            geometry = feature.GetGeometryRef()
+            fids.append(feature.GetFID())
+            shapes.append([[(x, y) for x, y, *_ in geometry.GetGeometryRef(i).GetPoints()]
+                           for i in range(geometry.GetGeometryCount())])
+        noded = node_grid_rings(shapes)
         io._check(layer.StartTransaction(), "début de transaction")
         polygons = 0
-        for fid in fids:
+        for fid, rings in zip(fids, noded, strict=True):
             feature = layer.GetFeature(fid)
             unit = feature.GetFieldAsInteger64("unit_id")
-            pixel_count, area, segments, mean = stats[unit]
-            feature.SetField("pixel_count", pixel_count)
-            feature.SetField("area_plan_m2", area)
-            feature.SetField("segment_count", segments)
-            for name, value in zip(("red_mean", "green_mean", "blue_mean"), mean, strict=True):
-                feature.SetField(name, value)
+            for name, value in rows[unit].items():
+                if value is not None:                   # None : champ laissé NULL
+                    feature.SetField(name, value)
+            polygon = ogr.Geometry(ogr.wkbPolygon)
+            for points in rings:
+                ring = ogr.Geometry(ogr.wkbLinearRing)
+                for x, y in points:
+                    ring.AddPoint_2D(x, y)
+                polygon.AddGeometry(ring)
+            io._check(feature.SetGeometry(polygon), "géométrie d'une unité")
             io._check(layer.SetFeature(feature), "mise à jour d'une unité")
             polygons += 1
         io._check(layer.CommitTransaction(), "fin de transaction")
@@ -125,20 +186,25 @@ def _write_units(path: Path, regions, grid: dict, stats: dict) -> int:
 def persist_delineation(
     *, preparation_directory: Path, segmentation_directory: Path,
     features_directory: Path, output_parent: Path,
-    config: DelineationConfig | None = None, control: DelineationControl | None = None,
+    config: DelineationConfig | None = None, control: LandcoverControl | None = None,
+    rules_path: Path | None = None,
 ) -> dict[str, Any]:
     """Fusionne les objets et publie les unités dans un nouveau dossier delineation_*.
 
     Les trois sources doivent être distinctes et complètes (schéma 1) ; le parent de
     sortie existe et n'est dans aucune d'elles. En cas d'échec, seul le dossier créé
-    est supprimé. Annulation coopérative aux checkpoints (DelineationCancelledError) ;
+    est supprimé. Annulation coopérative aux checkpoints (LandcoverCancelledError) ;
     aucun callback après publication de delineation.json.
+
+    Chaque unité reçoit une classe proposée (grand poste de la nomenclature ou
+    « Indéterminé ») par les règles déterministes de rules_path (par défaut
+    config/obia_rules.json), avec score, statut et provenance. Statut « proposé » ;
+    « proposé_hors_domaine » pour les unités classées si les paramètres réels (pixel,
+    lissage, fusion, SCR) sortent du domaine de validité des règles (report["validity"]).
     """
-    if control is None:
-        control = DelineationControl()
-    if not isinstance(control, DelineationControl):
-        raise ValueError("control doit être un DelineationControl.")
+    control = landcover_control(control, "Délimitation OBIA")
     control.checkpoint(0)
+    rules = load_rules(rules_path)
     if config is None:
         config = DelineationConfig()
     if not isinstance(config, DelineationConfig):
@@ -173,6 +239,23 @@ def persist_delineation(
     ids = objects["segment_id"]
     if not np.array_equal(np.unique(labels[mask]), ids):
         raise ValueError("Les objets des caractéristiques ne correspondent pas aux labels.")
+    # Domaine de validité des règles : paramètres réels de toute la chaîne.
+    preparation_meta = io._read_json(prep / "preparation.json")
+    segmentation_meta = io._read_json(seg / "segmentation.json")
+    slic = segmentation_meta.get("configuration") or {}
+    observed = {
+        "pixel_size_m": resolution,
+        "target_segment_area_m2": slic.get("target_segment_area_m2"),
+        "smoothing_m": slic.get("smoothing_m"),
+        "color_distance_max": float(config.color_distance_max),
+        "min_mapping_area_m2": float(config.min_mapping_area_m2),
+        "crs": _authority(grid["crs_wkt"]),
+    }
+    # Traçabilité de la préparation recopiée (préparations antérieures : champs nuls).
+    prep_trace = preparation_meta.get("traceability") or {}
+    trace = traceability(prep_trace.get("ortho"), prep_trace.get("source_label"),
+                         prep_trace.get("acquisition_date"))
+    provenance = unit_provenance(rules.provenance(), trace["acquisition_date"])
     control.checkpoint(30)
 
     pixel_area = resolution * resolution
@@ -196,12 +279,88 @@ def persist_delineation(
                     minlength=units + 1)[1:] / counts[1:]
         for c in range(3)
     ], axis=1)
-    stats = {
-        unit: (int(counts[unit]), float(counts[unit] * pixel_area), int(segments[unit]),
-               [float(v) for v in means[unit - 1]])
-        for unit in range(1, units + 1)
+    # Texture : écart-type intra-objet de l'unité, Var = somme n_i s_i² / N par bande
+    # (s : écart-type de l'objet). L'écart entre moyennes des objets (m_i - m)² est
+    # exclu : il mesurerait la mosaïque d'objets, pas la texture fine (règles v3).
+    spread = objects["rgb_std"] ** 2 * weights[:, None]
+    stds = np.sqrt(np.stack([
+        np.bincount(unit_of_object, weights=spread[:, c], minlength=units + 1)[1:]
+        for c in range(3)], axis=1) / counts[1:, None])
+    areas = counts[1:] * pixel_area
+    # Luminosité médiane des unités pondérée par la surface : contrôle radiométrique
+    # (avertissement seul).
+    brightness = means.mean(axis=1)
+    order = np.argsort(brightness, kind="stable")
+    cumulated = np.cumsum(areas[order])
+    observed["brightness_median"] = float(
+        brightness[order][np.searchsorted(cumulated, cumulated[-1] / 2)])
+    validity = check_validity(rules, observed,
+                              ortho_source=(preparation_meta.get("source") or {}).get("path"),
+                              acquisition_date=trace["acquisition_date"])
+
+    ndvi, ndvi_report = None, None
+    nir_path = prep / "image_nir.tif"
+    if nir_path.is_file():
+        before["nir"] = io._sha256(nir_path)
+        nir, nir_grid, nir_masks, _ = io._read_raster(nir_path, bands=1, data_type=gdal.GDT_Byte)
+        rgb, rgb_grid, _, _ = io._read_raster(prep / "image_rgb.tif", bands=3,
+                                              data_type=gdal.GDT_Byte)
+        io._same_grid(nir_grid, grid)
+        io._same_grid(rgb_grid, grid)
+        if not np.all(nir_masks[0][mask]):
+            raise ValueError("image_nir.tif masque des pixels du masque d'analyse.")
+        ndvi, undefined = unit_ndvi_means(rgb[..., 0], nir, regions, units)
+        known = [v for v in ndvi if v is not None]
+        ndvi_report = {
+            "field": "ndvi_mean",
+            "formula": "mean over unit pixels of (NIR - R) / (NIR + R)",
+            "values": "raw 8-bit digital numbers, not reflectance: relative index",
+            "undefined_pixels": undefined,
+            "units_without_ndvi": units - len(known),
+            "unit_ndvi": ({"min": min(known), "median": float(np.median(known)),
+                           "max": max(known)} if known else None),
+        }
+
+    fields = [("unit_id", "int"), ("pixel_count", "int"), ("area_plan_m2", "real"),
+              ("segment_count", "int"), ("red_mean", "real"), ("green_mean", "real"),
+              ("blue_mean", "real"), *((("ndvi_mean", "real"),) if ndvi is not None else ()),
+              ("brightness", "real"), ("exg", "real"), ("saturation", "real"),
+              ("texture", "real"), *((name, "text") for name in CLASS_TEXT_FIELDS[:4]),
+              ("score", "real"), *((name, "text") for name in CLASS_TEXT_FIELDS[4:])]
+    rows, classified = {}, {}
+    for unit in range(1, units + 1):
+        mean = [float(v) for v in means[unit - 1]]
+        unit_ndvi = None if ndvi is None else ndvi[unit - 1]
+        features = unit_features(mean, stds[unit - 1], unit_ndvi, float(areas[unit - 1]))
+        code, score, rule_id = classify(features, rules)
+        item = BY_CODE[code]
+        classified.setdefault(code, [0, 0.0])
+        classified[code][0] += 1
+        classified[code][1] += float(areas[unit - 1])
+        rows[unit] = {
+            "pixel_count": int(counts[unit]), "area_plan_m2": float(areas[unit - 1]),
+            "segment_count": int(segments[unit]), "red_mean": mean[0],
+            "green_mean": mean[1], "blue_mean": mean[2],
+            **({"ndvi_mean": unit_ndvi} if ndvi is not None else {}),
+            **{name: round(features[name], 4)
+               for name in ("brightness", "exg", "saturation", "texture")},
+            "pays_code": code, "pays_lib": item.label, "pays_grp": GROUPS[item.group],
+            "pays_detail": None, "score": score,
+            "statut": "proposé" if rule_id is None else validity["unit_status"],
+            "regle": rule_id,
+            "provenance": provenance,
+        }
+    classification = {
+        "fields": [*CLASS_TEXT_FIELDS[:4], "score", *CLASS_TEXT_FIELDS[4:]],
+        "rules": {"name": rules.name, "version": rules.version, "status": rules.status,
+                  "file": str(rules_path) if rules_path else "config/obia_rules.json",
+                  "sha256": rules.sha256},
+        "status": validity["unit_status"],
+        "score": "marge au seuil le plus juste, rapportée à l'échelle (0..1) ; "
+                 "pas une probabilité",
+        "by_code": {code: {"units": n, "area_plan_m2": area, "label": BY_CODE[code].label}
+                    for code, (n, area) in sorted(classified.items())},
     }
-    areas = np.array([value[1] for value in stats.values()])
     control.checkpoint(60)
 
     run = Path(tempfile.mkdtemp(prefix="delineation_", dir=parent))
@@ -216,18 +375,23 @@ def persist_delineation(
         control.checkpoint(75)
 
         vector_path = run / "delineation.gpkg"
-        polygons = _write_units(vector_path, regions, grid, stats)
+        polygons = _write_units(vector_path, regions, grid, fields, rows)
         if polygons != units:
             raise RuntimeError(
                 f"{polygons} polygones pour {units} unités : une unité n'est pas d'un seul tenant.")
         control.checkpoint(90)
 
         report = {
-            "schema_version": 1, "scope": "unclassified_delineation", "status": "complete",
+            "schema_version": 1, "scope": "classified_delineation", "status": "complete",
             "run_id": run.name, "output_directory": str(run),
-            "inputs_sha256": before, "configuration": asdict(config), "grid": grid,
+            "inputs_sha256": before,
+            # Dossiers d'entrée : chaîne de dépendances lue par la purge des sorties.
+            "input_directories": {"preparation": str(prep), "segmentation": str(seg),
+                                  "features": str(feat)},
+            "configuration": asdict(config), "grid": grid,
             "pixel_size_m": resolution, "layer_name": LAYER_NAME,
-            "versions": {"numpy": np.__version__, "gdal": gdal.VersionInfo("RELEASE_NAME")},
+            "versions": {"gdal": gdal.VersionInfo("RELEASE_NAME"), **library_versions()},
+            "traceability": trace,
             "diagnostics": {
                 "input_objects": len(ids), "units": units,
                 "merged_by_similarity": merged.merged_by_similarity,
@@ -237,6 +401,9 @@ def persist_delineation(
                 "unit_area_m2": {"min": float(areas.min()), "median": float(np.median(areas)),
                                  "max": float(areas.max())},
             },
+            "ndvi": ndvi_report,
+            "validity": validity,
+            "classification": classification,
             "area_method": "plane, surface projetée 2D dans le SCR de la grille "
                            "(pixels fois surface d'un pixel)",
             "regions_sha256": io._sha256(raster_path),
@@ -248,7 +415,10 @@ def persist_delineation(
                        encoding="utf-8")
         if io._read_json(tmp) != report:
             raise RuntimeError("Le manifeste de délimitation n'est pas relu à l'identique.")
-        if _snapshot(prep, seg, feat) != before:
+        after = _snapshot(prep, seg, feat)
+        if "nir" in before:
+            after["nir"] = io._sha256(nir_path)
+        if after != before:
             raise RuntimeError("Les sources ont changé pendant la délimitation.")
         control.checkpoint(99)
         tmp.replace(run / "delineation.json")

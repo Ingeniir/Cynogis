@@ -39,62 +39,6 @@ def _validate_number(
     elif value <= 0:
         raise ValueError(f"{name} doit être strictement positif.")
 
-@dataclass(frozen=True)
-class LandcoverConfig:
-    """Paramètres communs au pipeline OBIA.
-
-    Les valeurs par défaut sont expérimentales.
-
-    segment_min_area_m2 :
-        seuil de taille utilisé pendant la segmentation intermédiaire.
-
-    min_mapping_area_m2 :
-        seuil proposé pour la généralisation finale. Ce n'est pas une
-        interdiction de conserver de petits objets importants.
-
-    simplification_m :
-        paramètre de simplification en unités métriques. Sa signification
-        exacte dépendra de l'algorithme retenu ; il ne constitue pas une
-        garantie de déplacement maximal des frontières.
-
-    preserve_linear_features :
-        demande de protection des éléments étroits. Les règles concrètes
-        seront implémentées dans le moteur de généralisation.
-    """
-
-    working_resolution_m: float = 0.5
-    segment_min_area_m2: float = 5.0
-    min_mapping_area_m2: float = 150.0
-    simplification_m: float = 0.75
-    preserve_linear_features: bool = True
-
-    def __post_init__(self) -> None:
-        for name in (
-            "working_resolution_m",
-            "segment_min_area_m2",
-            "min_mapping_area_m2",
-        ):
-            _validate_number(name, getattr(self, name))
-
-        _validate_number(
-            "simplification_m",
-            self.simplification_m,
-            allow_zero=True,
-        )
-
-        if not isinstance(self.preserve_linear_features, bool):
-            raise ValueError("preserve_linear_features doit être un booléen.")
-
-        if self.segment_min_area_m2 > self.min_mapping_area_m2:
-            raise ValueError(
-                "segment_min_area_m2 ne doit pas dépasser "
-                "min_mapping_area_m2."
-            )
-
-    def to_dict(self) -> dict:
-        """Produit les paramètres sérialisables de la configuration."""
-        return asdict(self)
-
 def validate_rgb_bands(
         rgb_bands: list[int],
         band_count: int,
@@ -130,16 +74,58 @@ def validate_rgb_bands(
 
     return rgb_bands[0], rgb_bands[1], rgb_bands[2]
 
+def validate_nir_band(nir_band: object, rgb_bands, band_count: int) -> int | None:
+    """Indice facultatif de la bande proche infrarouge, distinct des bandes RGB.
+
+    None : pas de bande PIR. Ne prouve pas que la bande est réellement du PIR.
+    """
+    if nir_band is None:
+        return None
+    if isinstance(nir_band, bool) or not isinstance(nir_band, int):
+        raise ValueError("nir_band doit être un entier ou omis.")
+    if not 1 <= nir_band <= band_count:
+        raise ValueError(f"nir_band doit être compris entre 1 et {band_count}.")
+    if nir_band in rgb_bands:
+        raise ValueError("nir_band doit être distinct des bandes RGB.")
+    return nir_band
+
+
+def aoi_window(envelope, geotransform, width: int, height: int) -> tuple[int, int, int, int]:
+    """Fenêtre pixel (xoff, yoff, largeur, hauteur) couvrant l'emprise du périmètre.
+
+    envelope : (xmin, xmax, ymin, ymax), ordre d'OGR GetEnvelope, dans le SCR de la grille.
+    geotransform : grille GDAL nord en haut, sans rotation (transform[5] < 0).
+    Bornée au raster ; tout pixel dont le centre est dans le périmètre y figure
+    (arrondi vers l'extérieur). ValueError si le périmètre ne recouvre pas le raster.
+    """
+    xmin, xmax, ymin, ymax = (float(v) for v in envelope)
+    x0, step_x, _, y0, _, step_y = geotransform
+    col0 = max(0, math.floor((xmin - x0) / step_x))
+    col1 = min(width, math.ceil((xmax - x0) / step_x))
+    row0 = max(0, math.floor((ymax - y0) / step_y))
+    row1 = min(height, math.ceil((ymin - y0) / step_y))
+    if col1 <= col0 or row1 <= row0:
+        raise ValueError("Le périmètre ne recouvre pas l'emprise du raster.")
+    return col0, row0, col1 - col0, row1 - row0
+
+
 @dataclass(frozen=True)
 class PreparationConfig:
     """Configuration de la préparation native des entrées OBIA.
 
     La politique de validité est obligatoire.
     Cette première version ne permet pas d'ignorer les masques source.
+    max_pixels porte sur la grille de travail couvrant le périmètre, pas sur le
+    raster entier.
+
+    working_resolution_m :
+        None = résolution native. Sinon taille de pixel de travail en mètres, multiple
+        entier de la résolution native (voir resampling_factor) : moyenne par blocs.
     """
 
     validity_policy: str
     max_pixels: int = 1_000_000
+    working_resolution_m: float | None = None
 
     def __post_init__(self) -> None:
         if self.validity_policy != "respect_source_masks":
@@ -155,8 +141,49 @@ class PreparationConfig:
         ):
             raise ValueError("max_pixels doit être un entier strictement positif.")
 
+        if self.working_resolution_m is not None:
+            _validate_number("working_resolution_m", self.working_resolution_m)
+
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+MAX_RESAMPLING_FACTOR = 20
+
+
+def resampling_factor(working_resolution_m: float | None, native_m: float) -> int:
+    """Facteur entier k entre la résolution de travail et la résolution native.
+
+    None : 1 (pas de rééchantillonnage). Sinon working_resolution_m doit valoir k fois
+    la taille du pixel natif (tolérance relative 1e-6), avec 1 <= k <= 20 : un bloc de
+    k x k pixels natifs devient un pixel de travail, sans décalage de grille.
+    """
+    if working_resolution_m is None:
+        return 1
+    _validate_number("working_resolution_m", working_resolution_m)
+    factor = round(working_resolution_m / native_m)
+    if factor < 1 or not math.isclose(factor * native_m, working_resolution_m,
+                                      rel_tol=1e-6, abs_tol=0):
+        raise ValueError(
+            f"working_resolution_m doit être un multiple entier de la résolution native "
+            f"({native_m:g} m), par exemple {native_m * 2:g} ou {native_m * 4:g} m.")
+    if factor > MAX_RESAMPLING_FACTOR:
+        raise ValueError(f"working_resolution_m : au plus {MAX_RESAMPLING_FACTOR} fois la "
+                         f"résolution native ({native_m * MAX_RESAMPLING_FACTOR:g} m).")
+    return factor
+
+
+def coarse_window(xoff: int, yoff: int, width: int, height: int,
+                  factor: int) -> tuple[int, int, int, int]:
+    """Fenêtre de travail (en pixels de travail) couvrant une fenêtre native.
+
+    Les blocs restent alignés sur l'origine du raster : bloc (i, j) = pixels natifs
+    [i*k, (i+1)*k). Le dernier bloc peut déborder du raster (complété par l'appelant).
+    """
+    col0, row0 = xoff // factor, yoff // factor
+    col1 = -(-(xoff + width) // factor)
+    row1 = -(-(yoff + height) // factor)
+    return col0, row0, col1 - col0, row1 - row0
 
 
 def resolve_output_parent(requested: object, root: Path) -> Path:
@@ -220,3 +247,43 @@ class DelineationConfig:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# Contrôle qualité de la préparation (pas un seuil réglementaire) : écart relatif admis
+# entre la surface du périmètre et la surface d'analyse rastérisée.
+AOI_AREA_TOLERANCE = 0.01
+
+
+def compare_aoi_area(aoi_area_m2: float, aoi_area_method: str,
+                     analysis_area_m2: float) -> dict:
+    """Surface du périmètre (ellipsoïdale) contre surface d'analyse (pixels, plane).
+
+    L'écart vient surtout du périmètre hors emprise du raster, des pixels exclus par
+    les masques et de la rastérisation au centre des pixels (périmètre petit ou étroit).
+    Le passage plan/ellipsoïde n'y pèse que le facteur d'échelle UTM au carré
+    (≈ +0,01 % à La Réunion, ≈ -0,08 % à Mayotte). warning : texte ou None.
+    """
+    aoi = float(aoi_area_m2)
+    analysis = float(analysis_area_m2)
+    if not math.isfinite(aoi) or aoi <= 0 or not math.isfinite(analysis) or analysis < 0:
+        raise ValueError("Surfaces du périmètre et d'analyse invalides.")
+    deviation = analysis / aoi - 1
+    warning = None
+    if abs(deviation) > AOI_AREA_TOLERANCE:
+        warning = (
+            f"Surface d'analyse {analysis / 10_000:.4f} ha : {deviation:+.1%} par rapport "
+            f"au périmètre ({aoi / 10_000:.4f} ha, {aoi_area_method}) ; tolérance "
+            f"±{AOI_AREA_TOLERANCE:.0%}. Vérifier : périmètre hors de l'emprise du raster, "
+            "pixels exclus par les masques source, périmètre petit ou étroit par rapport au "
+            "pixel (rastérisation au centre des pixels). Le passage plan/ellipsoïde n'explique "
+            "que ≈ 0,01 % (La Réunion) à 0,08 % (Mayotte).")
+    return {
+        "aoi_area_m2": aoi,
+        "aoi_area_method": aoi_area_method,
+        "analysis_area_m2": analysis,
+        "analysis_area_method": "plane, surface projetée 2D (pixels d'analyse fois "
+                                "surface d'un pixel de travail)",
+        "relative_deviation": deviation,
+        "tolerance": AOI_AREA_TOLERANCE,
+        "warning": warning,
+    }
