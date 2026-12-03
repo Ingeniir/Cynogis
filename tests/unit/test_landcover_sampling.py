@@ -93,6 +93,8 @@ def test_refusals_and_unestimable_variance():
         ls.estimate({("1", "1"): 5}, {"1": 0.5, "2": 0.5}, 1.0, 1.96)
     with pytest.raises(ValueError, match="« 0 »"):
         ls.estimate({("1", "0"): 5, ("1", "1"): 5}, {"1": 1.0}, 1.0, 1.96)
+    with pytest.raises(ValueError, match="absente"):
+        ls.estimate({("1", "1"): 5, ("9", "1"): 5}, {"1": 1.0}, 1.0, 1.96)
     out = ls.estimate({("1", "1"): 1, ("2", "2"): 10}, {"1": 0.5, "2": 0.5}, 1.0, 1.96)
     assert out["user_accuracy"]["1"]["se"] is None
     assert out["overall_accuracy"]["se"] is None
