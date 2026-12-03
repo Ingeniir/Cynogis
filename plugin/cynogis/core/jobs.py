@@ -71,6 +71,8 @@ class PrepareLandcover:
     config: PreparationConfig
     label: str = "Préparation des entrées OBIA"
     nir_band: int | None = None
+    source_label: str | None = None
+    acquisition_date: str | None = None
 
 
 @dataclass(frozen=True)

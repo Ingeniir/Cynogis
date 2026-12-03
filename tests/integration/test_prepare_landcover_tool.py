@@ -282,7 +282,8 @@ def test_registry_discovers_tool_through_existing_module():
         entry = next(e for e in catalog if e["name"] == TOOL)
         schema = entry["input_schema"]
         # output_parent : facultatif (racine imposée par Cynogis si omis) ; nir_band aussi.
-        optional = {"output_parent", "nir_band", "working_resolution_m"}
+        optional = {"output_parent", "nir_band", "working_resolution_m",
+                    "source_label", "acquisition_date"}
         assert sorted(schema["required"]) == sorted(set(signature) - optional)
         for name in optional:
             assert inspect.signature(spec.handler).parameters[name].default is None
@@ -319,6 +320,7 @@ def test_invalid_parameters_create_no_output():
             "bandes": {"rgb_bands": [1, 1, 2]},
             "politique": {"validity_policy": "ignorer"},
             "entite": {"aoi_feature_id": 999},
+            "millesime": {"acquisition_date": "30/06/2022"},
         }
         for label, override in cases.items():
             response = dispatcher.dispatch(
@@ -659,8 +661,13 @@ def test_real_task_end_to_end():
         assert excluded >= 1
         assert any(f"{excluded} pixels du périmètre sont exclus" in w for w in final.warnings)
         assert any("sans prouver une absence réelle de donnée" in w for w in final.warnings)
+        trace = report["traceability"]                      # params absents : warnings
+        assert trace["ortho"]["sha256"] == source_hash and trace["acquisition_date"] is None
+        assert any("source_label absent" in w for w in final.warnings)
+        assert any("acquisition_date absent" in w for w in final.warnings)
+        assert "scipy" in report["versions"]
 
-        entries = [e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
+        entries =[e for e in audit.recent(10) if e["tool"] == TOOL and e["ok"]]
         assert len(entries) == 1
         assert sorted(entries[0]["outputs"]) == sorted(
             str(directory / name) for name in report["files"])

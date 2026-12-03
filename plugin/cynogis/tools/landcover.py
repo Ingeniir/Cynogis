@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -36,6 +37,7 @@ from ..core.landcover import (
     validate_rgb_bands,
 )
 from ..core.landcover_classify import load_rules
+from ..core.landcover_trace import parse_acquisition_date
 from ..core.registry import Level, tool
 from ..core.schema import Param
 from .common import (
@@ -437,6 +439,16 @@ def _build_preparation_step(
         required=False,
     ),
     "output_parent": Param("string", _OUTPUT_PARENT_HELP, required=False),
+    "source_label": Param(
+        "string",
+        "Nom de l'orthophoto source pour la traçabilité (ex. « BD ORTHO IRC 2022 "
+        "La Réunion »), recopié dans les manifestes.",
+        required=False),
+    "acquisition_date": Param(
+        "string",
+        "Millésime de l'orthophoto : année « AAAA » ou date de prise de vue "
+        "« AAAA-MM-JJ » ; repris dans l'attribut provenance des unités.",
+        required=False),
 })
 def prepare_landcover_inputs(
     raster_layer_id: str,
@@ -447,6 +459,8 @@ def prepare_landcover_inputs(
     nir_band: int | None = None,
     working_resolution_m: float | None = None,
     output_parent: str | None = None,
+    source_label: str | None = None,
+    acquisition_date: str | None = None,
 ) -> Steps:
     """Prépare les entrées OBIA dans un nouveau dossier, sans segmentation.
 
@@ -463,6 +477,12 @@ def prepare_landcover_inputs(
     coopérative. Sorties dans <projet>/mcp_outputs/obia/ (repli
     ~/.cynogis/mcp_outputs/obia/ si le projet n'est pas enregistré).
     """
+    # Avant _build_preparation_step, qui crée la racine de sortie en dernier.
+    try:
+        acquisition_date = parse_acquisition_date(acquisition_date)
+    except ValueError as exc:
+        raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+    source_label = (source_label or "").strip() or None
     step, warnings = _build_preparation_step(
         raster_layer_id=raster_layer_id,
         aoi_layer_id=aoi_layer_id,
@@ -473,6 +493,13 @@ def prepare_landcover_inputs(
         nir_band=nir_band,
         working_resolution_m=working_resolution_m,
     )
+    step = replace(step, source_label=source_label, acquisition_date=acquisition_date)
+    if source_label is None:
+        warnings.append("source_label absent : orthophoto source non nommée dans les "
+                        "manifestes (seule son empreinte est tracée).")
+    if acquisition_date is None:
+        warnings.append("acquisition_date absent : millésime de l'orthophoto inconnu, "
+                        "noté « inconnu » dans la provenance des unités.")
 
     report = yield step
 
