@@ -29,6 +29,7 @@ from ..core.landcover import DelineationConfig
 from ..core.landcover_classify import check_validity, classify, load_rules, unit_features
 from ..core.landcover_execution import LandcoverControl, landcover_control
 from ..core.landcover_simplify import node_grid_rings
+from ..core.landcover_trace import library_versions, traceability, unit_provenance
 from ..core.landscape import BY_CODE, GROUPS
 from .merge import merge_segments
 from .persist_features import _directory, _schema
@@ -241,13 +242,18 @@ def persist_delineation(
     # Domaine de validité des règles : paramètres réels de toute la chaîne.
     preparation_meta = io._read_json(prep / "preparation.json")
     segmentation_meta = io._read_json(seg / "segmentation.json")
-    validity = check_validity(rules, {
+    observed = {
         "pixel_size_m": resolution,
         "smoothing_m": (segmentation_meta.get("configuration") or {}).get("smoothing_m"),
         "color_distance_max": float(config.color_distance_max),
         "min_mapping_area_m2": float(config.min_mapping_area_m2),
         "crs": _authority(grid["crs_wkt"]),
-    }, ortho_source=(preparation_meta.get("source") or {}).get("path"))
+    }
+    # Traçabilité de la préparation recopiée (préparations antérieures : champs nuls).
+    prep_trace = preparation_meta.get("traceability") or {}
+    trace = traceability(prep_trace.get("ortho"), prep_trace.get("source_label"),
+                         prep_trace.get("acquisition_date"))
+    provenance = unit_provenance(rules.provenance(), trace["acquisition_date"])
     control.checkpoint(30)
 
     pixel_area = resolution * resolution
@@ -279,6 +285,15 @@ def persist_delineation(
         np.bincount(unit_of_object, weights=spread[:, c], minlength=units + 1)[1:]
         for c in range(3)], axis=1) / counts[1:, None])
     areas = counts[1:] * pixel_area
+    # Luminosité médiane des unités pondérée par la surface : contrôle radiométrique
+    # (avertissement seul).
+    brightness = means.mean(axis=1)
+    order = np.argsort(brightness, kind="stable")
+    cumulated = np.cumsum(areas[order])
+    observed["brightness_median"] = float(
+        brightness[order][np.searchsorted(cumulated, cumulated[-1] / 2)])
+    validity = check_validity(rules, observed,
+                              ortho_source=(preparation_meta.get("source") or {}).get("path"))
 
     ndvi, ndvi_report = None, None
     nir_path = prep / "image_nir.tif"
@@ -330,7 +345,7 @@ def persist_delineation(
             "pays_detail": None, "score": score,
             "statut": "proposé" if rule_id is None else validity["unit_status"],
             "regle": rule_id,
-            "provenance": rules.provenance(),
+            "provenance": provenance,
         }
     classification = {
         "fields": [*CLASS_TEXT_FIELDS[:4], "score", *CLASS_TEXT_FIELDS[4:]],
@@ -372,7 +387,8 @@ def persist_delineation(
                                   "features": str(feat)},
             "configuration": asdict(config), "grid": grid,
             "pixel_size_m": resolution, "layer_name": LAYER_NAME,
-            "versions": {"numpy": np.__version__, "gdal": gdal.VersionInfo("RELEASE_NAME")},
+            "versions": {"gdal": gdal.VersionInfo("RELEASE_NAME"), **library_versions()},
+            "traceability": trace,
             "diagnostics": {
                 "input_objects": len(ids), "units": units,
                 "merged_by_similarity": merged.merged_by_similarity,

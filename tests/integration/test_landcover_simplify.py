@@ -366,6 +366,14 @@ def test_s1_couche_distincte_brute_intacte_sans_ecrasement(env, tmp_path):
     assert first.data["tolerance_px"] == pytest.approx(1.0)        # défaut : 1 pixel
     assert first.data["tolerance_m"] == pytest.approx(PIXEL)
     assert first.data["gap_width_m"] == pytest.approx(0.5 * PIXEL)
+    manifest_sha = sha256(raw_path.parent / "delineation.json")
+    for response in (first, second):                  # sidecar de traçabilité, un par sortie
+        sidecar = output_file(response).with_suffix(".simplification.json")
+        record = json.loads(sidecar.read_text(encoding="utf-8"))
+        assert record["delineation_json_sha256"] == manifest_sha
+        assert record["topology_ok"] is response.data["topology_ok"]
+        assert record["tolerance_m"] == pytest.approx(PIXEL)
+        assert record["plugin_version"] and record["source"]["path"]
 
     listed = env.call("list_landcover_outputs")       # hors périmètre de la purge
     assert listed.ok, listed.error
