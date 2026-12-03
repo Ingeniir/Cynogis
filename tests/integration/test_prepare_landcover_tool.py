@@ -90,6 +90,12 @@ STOP = threading.Event()
 
 
 # --- Outils --------------------------------------------------------------------------------
+def _same_geometry(a: QgsGeometry, b: QgsGeometry) -> bool:
+    """isExactlyEqual (QGIS >= 4.2, equals() y est déprécié), sinon equals() (3.38+)."""
+    exact = getattr(a, "isExactlyEqual", None)
+    return exact(b) if exact is not None else a.equals(b)
+
+
 def spin(condition, timeout=30.0) -> bool:
     deadline = time.monotonic() + timeout
     while not condition() and time.monotonic() < deadline:
@@ -454,13 +460,13 @@ def test_layer_id_and_feature_id_are_not_confused():
         aoi, fid = env.aoi()
         assert fid == decoy_fid                             # même fid, couches distinctes
         expected = aoi.getFeature(fid).geometry()
-        assert not expected.equals(decoy.getFeature(decoy_fid).geometry())
+        assert not _same_geometry(expected, decoy.getFeature(decoy_fid).geometry())
 
         step, _ = landcover._build_preparation_step(
             raster.id(), aoi.id(), fid, [1, 2, 3], str(env.output), "respect_source_masks")
         captured = QgsGeometry()
         captured.fromWkb(step.aoi_wkb)
-        assert captured.equals(expected)                    # périmètre de aoi_layer_id
+        assert _same_geometry(captured, expected)           # périmètre de aoi_layer_id
         assert step.aoi_crs_wkt == aoi.crs().toWkt()
         assert env.outputs() == []
 
