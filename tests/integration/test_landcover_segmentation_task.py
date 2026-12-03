@@ -25,7 +25,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -53,6 +52,7 @@ if _QGS is None:
     _QGS.initQgis()
 
 import numpy as np  # noqa: E402
+from _temp_root import TempRoot, module_fixture  # noqa: E402
 from osgeo import gdal, ogr, osr  # noqa: E402
 from qgis.core import QgsProject, QgsTask  # noqa: E402
 
@@ -71,6 +71,10 @@ from cynogis.tools import tasks as tasks_mod  # noqa: E402
 from cynogis.tools.landcover_guard import _PROPERTY_NAME as GUARD  # noqa: E402
 from cynogis.tools.landcover_step_tasks import LandcoverStepTask  # noqa: E402
 from cynogis.tools.tasks import ProcessingExecutor  # noqa: E402
+
+TMP = TempRoot("cynogis_segtask_test_")  # effacé en fin de fichier si tout passe
+if __name__ != "__main__":
+    _clean_temp_root = module_fixture(pytest, TMP)
 
 PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugin"
 X0, Y0, PIXEL = 341000.0, 7642400.0, 0.5
@@ -182,7 +186,7 @@ def _prepare_step(sample) -> PrepareLandcover:
 
 
 def make_sample(prefix: str, *, prepared: bool = True) -> dict:
-    root = Path(tempfile.mkdtemp(prefix=prefix)).resolve()
+    root = TMP.new(prefix)
     source = root / "source.tif"
     rgb = np.random.default_rng(20261118).integers(0, 255, (3, SIZE, SIZE), dtype=np.uint8)
     rgb[0, : SIZE // 2] = 200
@@ -672,5 +676,6 @@ if __name__ == "__main__":
             traceback.print_exc()
         else:
             print(f"PASS {name}")
+    TMP.close(failed=bool(failed))
     print(f"{len(tests) - failed} réussis, {failed} échoués")
     sys.exit(1 if failed else 0)
