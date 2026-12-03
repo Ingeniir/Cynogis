@@ -247,3 +247,43 @@ class DelineationConfig:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# Contrôle qualité de la préparation (pas un seuil réglementaire) : écart relatif admis
+# entre la surface du périmètre et la surface d'analyse rastérisée.
+AOI_AREA_TOLERANCE = 0.01
+
+
+def compare_aoi_area(aoi_area_m2: float, aoi_area_method: str,
+                     analysis_area_m2: float) -> dict:
+    """Surface du périmètre (ellipsoïdale) contre surface d'analyse (pixels, plane).
+
+    L'écart vient surtout du périmètre hors emprise du raster, des pixels exclus par
+    les masques et de la rastérisation au centre des pixels (périmètre petit ou étroit).
+    Le passage plan/ellipsoïde n'y pèse que le facteur d'échelle UTM au carré
+    (≈ +0,01 % à La Réunion, ≈ -0,08 % à Mayotte). warning : texte ou None.
+    """
+    aoi = float(aoi_area_m2)
+    analysis = float(analysis_area_m2)
+    if not math.isfinite(aoi) or aoi <= 0 or not math.isfinite(analysis) or analysis < 0:
+        raise ValueError("Surfaces du périmètre et d'analyse invalides.")
+    deviation = analysis / aoi - 1
+    warning = None
+    if abs(deviation) > AOI_AREA_TOLERANCE:
+        warning = (
+            f"Surface d'analyse {analysis / 10_000:.4f} ha : {deviation:+.1%} par rapport "
+            f"au périmètre ({aoi / 10_000:.4f} ha, {aoi_area_method}) ; tolérance "
+            f"±{AOI_AREA_TOLERANCE:.0%}. Vérifier : périmètre hors de l'emprise du raster, "
+            "pixels exclus par les masques source, périmètre petit ou étroit par rapport au "
+            "pixel (rastérisation au centre des pixels). Le passage plan/ellipsoïde n'explique "
+            "que ≈ 0,01 % (La Réunion) à 0,08 % (Mayotte).")
+    return {
+        "aoi_area_m2": aoi,
+        "aoi_area_method": aoi_area_method,
+        "analysis_area_m2": analysis,
+        "analysis_area_method": "plane, surface projetée 2D (pixels d'analyse fois "
+                                "surface d'un pixel de travail)",
+        "relative_deviation": deviation,
+        "tolerance": AOI_AREA_TOLERANCE,
+        "warning": warning,
+    }

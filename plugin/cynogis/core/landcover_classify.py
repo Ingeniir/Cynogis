@@ -32,6 +32,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 from .landscape import BY_CODE
@@ -40,9 +41,8 @@ FEATURES = ("brightness", "exg", "blue_ratio", "saturation", "texture", "ndvi_me
             "area_m2")
 DEFAULT_RULES_FILE = Path(__file__).resolve().parents[1] / "config" / "obia_rules.json"
 # Paramètres de délimitation bornés par le bloc « validity » des règles.
-VALIDITY_RANGES = ("pixel_size_m", "smoothing_m", "color_distance_max",
-                   "min_mapping_area_m2")
-MAYOTTE_CRS = "EPSG:4471"
+VALIDITY_RANGES = ("pixel_size_m", "target_segment_area_m2", "smoothing_m",
+                   "color_distance_max", "min_mapping_area_m2")
 STATUS_IN_DOMAIN = "proposé"
 STATUS_OUT_OF_DOMAIN = "proposé_hors_domaine"
 
@@ -68,6 +68,15 @@ class Validity:
     ranges: Mapping[str, tuple[float, float]]
     crs: tuple[str, ...]
     radiometry: Radiometry | None = None
+    vintage: VintageCheck | None = None
+
+
+@dataclass(frozen=True)
+class VintageCheck:
+    """SCR où le millésime de l'ortho est comparé à un événement (ex. cyclone Chido)."""
+    crs: tuple[str, ...]
+    event: str
+    event_date: str                               # AAAA-MM-JJ
 
 
 @dataclass(frozen=True)
@@ -128,7 +137,55 @@ def _parse_validity(raw: object) -> Validity:
             or not all(isinstance(c, str) and c.startswith("EPSG:") for c in crs)):
         raise ValueError("validity.crs : liste non vide de codes « EPSG:… » attendue.")
     return Validity(area, ranges, tuple(crs),
-                    _parse_radiometry(raw.get("radiometry_warning_only")))
+                    _parse_radiometry(raw.get("radiometry_warning_only")),
+                    _parse_vintage(raw.get("vintage_check")))
+
+
+def _parse_vintage(raw: object) -> VintageCheck | None:
+    if raw is None:
+        return None
+    where = "validity.vintage_check"
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{where} : objet attendu.")
+    crs = raw.get("crs")
+    event = str(raw.get("event") or "").strip()
+    event_date = str(raw.get("event_date") or "")
+    if (not isinstance(crs, list) or not crs
+            or not all(isinstance(c, str) and c.startswith("EPSG:") for c in crs)):
+        raise ValueError(f"{where}.crs : liste non vide de codes « EPSG:… » attendue.")
+    try:
+        date.fromisoformat(event_date)
+    except ValueError:
+        raise ValueError(f"{where}.event_date : date « AAAA-MM-JJ » attendue.") from None
+    if not event or len(event_date) != 10:
+        raise ValueError(f"{where} : event et event_date « AAAA-MM-JJ » obligatoires.")
+    return VintageCheck(tuple(crs), event, event_date)
+
+
+def _vintage_warning(check: VintageCheck, acquisition_date: str | None,
+                     ortho_source: str | None) -> str:
+    """Rappel du millésime de l'ortho par rapport à l'événement (dates ISO comparables)."""
+    event = f"{check.event} ({check.event_date})"
+    if acquisition_date and len(acquisition_date) == 10:
+        before = acquisition_date < check.event_date
+    elif acquisition_date and acquisition_date[:4] != check.event_date[:4]:
+        before = acquisition_date[:4] < check.event_date[:4]
+    else:
+        before = None                             # inconnue ou même année : indécidable
+    if before is True:
+        return (f"Ortho antérieure au {event} (prise de vue {acquisition_date}) : "
+                "végétation potentiellement disparue, bâti potentiellement détruit ; "
+                "l'image ne représente plus l'occupation du sol actuelle.")
+    if before is False:
+        return (f"Ortho postérieure au {event} (prise de vue {acquisition_date}) : "
+                "végétation possiblement défoliée ou en reprise, à ne pas confondre "
+                "avec une végétation basse ou un sol nu.")
+    known = (f"millésime {acquisition_date} sans date précise"
+             if acquisition_date else "millésime inconnu")
+    source = f", {ortho_source}" if ortho_source else ""
+    return (f"Vérifier le millésime de l'orthophoto ({known}{source}) par rapport au "
+            f"{event} : antérieure, elle ne représente plus l'occupation du sol actuelle ; "
+            "postérieure, la végétation peut être défoliée.")
 
 
 def _parse_radiometry(raw: object) -> Radiometry | None:
@@ -233,7 +290,8 @@ def load_rules(path: Path | None = None) -> Rules:
 
 
 def check_validity(rules: Rules, actual: Mapping[str, object],
-                   ortho_source: str | None = None) -> dict:
+                   ortho_source: str | None = None,
+                   acquisition_date: str | None = None) -> dict:
     """Compare les paramètres réels d'une délimitation au domaine de validité des règles.
 
     actual : valeurs de VALIDITY_RANGES (None = inconnue, donc hors domaine), « crs »
@@ -241,8 +299,9 @@ def check_validity(rules: Rules, actual: Mapping[str, object],
     pondérée par la surface) : comparée au calage, avertissement seul, jamais de
     changement de statut. Retour (sérialisable JSON) : in_domain, status des unités
     classées, gaps (paramètre, valeur, domaine) et warnings. SCR hors domaine : rappel
-    que les règles viennent d'ailleurs ; Mayotte (EPSG:4471) : rappel du millésime de
-    l'ortho à comparer au cyclone Chido (décembre 2024).
+    que les règles viennent d'ailleurs ; SCR de validity.vintage_check (Mayotte) :
+    millésime de l'ortho (acquisition_date, « AAAA » ou « AAAA-MM-JJ ») comparé à la
+    date de l'événement de la configuration (cyclone Chido).
     """
     validity = rules.validity
     if validity is None:
@@ -287,12 +346,8 @@ def check_validity(rules: Rules, actual: Mapping[str, object],
                 "(autre millésime ou mosaïque, ombres, saison) ; l'écart peut aussi venir "
                 "de la seule composition du périmètre (zone surtout boisée ou bâtie). "
                 "Avertissement seul : statut des unités inchangé.")
-    if crs == MAYOTTE_CRS:
-        warnings.append(
-            "Mayotte : vérifier le millésime de l'orthophoto"
-            f"{f' ({ortho_source})' if ortho_source else ''} par rapport au cyclone Chido "
-            "(décembre 2024) ; une image antérieure ne représente plus l'occupation du sol "
-            "actuelle (végétation et bâti détruits).")
+    if validity.vintage is not None and crs in validity.vintage.crs:
+        warnings.append(_vintage_warning(validity.vintage, acquisition_date, ortho_source))
     return {
         "calibration_area": validity.calibration_area,
         "parameters": {**{name: actual.get(name) for name in VALIDITY_RANGES}, "crs": crs},
@@ -300,6 +355,7 @@ def check_validity(rules: Rules, actual: Mapping[str, object],
         "unit_status": STATUS_OUT_OF_DOMAIN if gaps else STATUS_IN_DOMAIN,
         "gaps": gaps,
         "ortho_source": ortho_source,
+        "acquisition_date": acquisition_date,
         "radiometry": radiometry,
         "warnings": warnings,
     }

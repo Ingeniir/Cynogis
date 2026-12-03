@@ -35,6 +35,8 @@ def _run_preparation(step: PrepareLandcover, control) -> dict[str, Any]:
         nir_band=step.nir_band,
         source_label=step.source_label,
         acquisition_date=step.acquisition_date,
+        aoi_area_m2=step.aoi_area_m2,
+        aoi_area_method=step.aoi_area_method,
         output_parent=step.output_parent,
         config=step.config,
         control=control,
