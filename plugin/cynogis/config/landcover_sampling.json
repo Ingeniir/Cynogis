@@ -1,0 +1,10 @@
+{
+  "version": "1",
+  "target_standard_error_overall": 0.02,
+  "alternative_standard_error_overall": 0.025,
+  "expected_user_accuracy": {"default": 0.80, "by_code": {}},
+  "min_per_stratum": 50,
+  "z_95": 1.96,
+  "reference_excluded_warning_rate": 0.10,
+  "default_seed": 2975
+}
