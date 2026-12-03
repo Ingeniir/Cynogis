@@ -130,12 +130,32 @@ def validate_rgb_bands(
 
     return rgb_bands[0], rgb_bands[1], rgb_bands[2]
 
+def aoi_window(envelope, geotransform, width: int, height: int) -> tuple[int, int, int, int]:
+    """Fenêtre pixel (xoff, yoff, largeur, hauteur) couvrant l'emprise du périmètre.
+
+    envelope : (xmin, xmax, ymin, ymax), ordre d'OGR GetEnvelope, dans le SCR de la grille.
+    geotransform : grille GDAL nord en haut, sans rotation (transform[5] < 0).
+    Bornée au raster ; tout pixel dont le centre est dans le périmètre y figure
+    (arrondi vers l'extérieur). ValueError si le périmètre ne recouvre pas le raster.
+    """
+    xmin, xmax, ymin, ymax = (float(v) for v in envelope)
+    x0, step_x, _, y0, _, step_y = geotransform
+    col0 = max(0, math.floor((xmin - x0) / step_x))
+    col1 = min(width, math.ceil((xmax - x0) / step_x))
+    row0 = max(0, math.floor((ymax - y0) / step_y))
+    row1 = min(height, math.ceil((ymin - y0) / step_y))
+    if col1 <= col0 or row1 <= row0:
+        raise ValueError("Le périmètre ne recouvre pas l'emprise du raster.")
+    return col0, row0, col1 - col0, row1 - row0
+
+
 @dataclass(frozen=True)
 class PreparationConfig:
     """Configuration de la préparation native des entrées OBIA.
 
     La politique de validité est obligatoire.
     Cette première version ne permet pas d'ignorer les masques source.
+    max_pixels porte sur la fenêtre du périmètre (aoi_window), pas sur le raster entier.
     """
 
     validity_policy: str

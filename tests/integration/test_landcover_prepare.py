@@ -213,7 +213,7 @@ def test_multipolygon(sample):
 @pytest.mark.parametrize(
     ("bounds", "message"),
     [
-        ((342000, 7642398, 342002, 7642400), "aucun pixel"),
+        ((342000, 7642398, 342002, 7642400), "ne recouvre pas"),
         ((341000, 7642399.5, 341000.5, 7642400), "aucun pixel analysable"),
     ],
 )
@@ -235,6 +235,30 @@ def test_pixel_limit_is_enforced(sample):
     )
     with pytest.raises(ValueError, match="max_pixels"):
         _run(sample, config=config)
+
+
+def test_only_aoi_window_is_read_and_limited(sample):
+    # Raster 4x4 (16 px) au-delà de max_pixels=4 ; le périmètre ne couvre que
+    # les pixels (lignes 2-3, colonnes 1-2) : seule cette fenêtre est lue.
+    config = PreparationConfig(validity_policy="respect_source_masks", max_pixels=4)
+    report = _run(
+        sample,
+        config=config,
+        aoi_wkb=_wkb(_rectangle(341000.5, 7642398, 341001.5, 7642399)),
+    )
+    run = Path(report["output_directory"])
+
+    assert report["source_window"] == {
+        "xoff": 1, "yoff": 2, "width": 2, "height": 2,
+        "source_width": 4, "source_height": 4,
+    }
+    assert report["grid"]["geotransform"] == [341000.5, 0.5, 0.0, 7642399.0, 0.0, -0.5]
+    np.testing.assert_array_equal(
+        _read(run / "image_rgb.tif"), sample["values"][:, 2:4, 1:3]
+    )
+    # Pixel (2, 2) : bleu = 0, valide ; aucune valeur 255 dans la fenêtre.
+    assert report["counts"]["total_pixels"] == 4
+    assert report["counts"]["analysis_pixels"] == 4
 
 
 def test_rotated_grid_is_rejected(sample):
