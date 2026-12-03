@@ -175,7 +175,10 @@ def persist_object_features(
         report = {
             'schema_version': 1, 'scope': 'unclassified_object_features', 'status': 'complete',
             'run_id': run.name, 'output_directory': str(run),
-            'inputs_sha256': before, 'grid': grid, 'pixel_size_m': resolution,
+            'inputs_sha256': before,
+            # Dossiers d'entrée : chaîne de dépendances lue par la purge des sorties.
+            'input_directories': {'preparation': str(prep), 'segmentation': str(seg)},
+            'grid': grid, 'pixel_size_m': resolution,
             'versions': {'numpy': np.__version__, 'gdal': gdal.VersionInfo('RELEASE_NAME')},
             'tables': {'objects': objects, 'edges': edges},
             'diagnostics': {
