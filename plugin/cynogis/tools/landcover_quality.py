@@ -132,6 +132,10 @@ def evaluate_landcover(layer_id: str, reference_layer_id: str, reference_field: 
                         "ignorées : vérifier avec check_geometries.")
     if not matrix:
         warnings.append("Aucun recouvrement entre la couche OBIA et la référence.")
+    if metrics["reference_undetermined_m2"] > 0:
+        warnings.append(f"{metrics['reference_undetermined_m2'] / 10_000:.4f} ha de "
+                        "référence codée « 0 » (Indéterminé) sous des unités classées : "
+                        "exclus du taux d'accord (reference_undetermined_ha).")
     warnings.append("Indicateurs sur la seule surface commune aux deux couches ; la "
                     "pertinence des limites n'est pas mesurée ici (contrôle visuel).")
     ha = 10_000
@@ -141,11 +145,12 @@ def evaluate_landcover(layer_id: str, reference_layer_id: str, reference_field: 
         "units_compared": units,
         "classes": classes,
         "matrix_ha": {pred: {ref: round(matrix.get((pred, ref), 0.0) / ha, 4)
-                             for ref in classes if ref != UNDETERMINED}
+                             for ref in classes}
                       for pred in classes},
         "matrix_note": "lignes : classes proposées par l'OBIA ; colonnes : référence",
         "compared_ha": round(metrics["compared_m2"] / ha, 4),
         "undetermined_ha": round(metrics["undetermined_m2"] / ha, 4),
+        "reference_undetermined_ha": round(metrics["reference_undetermined_m2"] / ha, 4),
         "undetermined_share": metrics["undetermined_share"],
         "overall_agreement": metrics["overall_agreement"],
         "kappa": metrics["kappa"],
