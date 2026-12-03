@@ -67,6 +67,15 @@ class Validity:
     calibration_area: str
     ranges: Mapping[str, tuple[float, float]]
     crs: tuple[str, ...]
+    radiometry: Radiometry | None = None
+
+
+@dataclass(frozen=True)
+class Radiometry:
+    """Luminosité médiane de calage : écart au-delà de la tolérance = avertissement seul."""
+    brightness_median: Mapping[float, float]      # taille de pixel (m) → médiane 0..255
+    tolerance: float
+    gain_sensitivity: str
 
 
 @dataclass(frozen=True)
@@ -118,7 +127,46 @@ def _parse_validity(raw: object) -> Validity:
     if (not isinstance(crs, list) or not crs
             or not all(isinstance(c, str) and c.startswith("EPSG:") for c in crs)):
         raise ValueError("validity.crs : liste non vide de codes « EPSG:… » attendue.")
-    return Validity(area, ranges, tuple(crs))
+    return Validity(area, ranges, tuple(crs),
+                    _parse_radiometry(raw.get("radiometry_warning_only")))
+
+
+def _parse_radiometry(raw: object) -> Radiometry | None:
+    if raw is None:
+        return None
+    where = "validity.radiometry_warning_only"
+    medians = raw.get("brightness_median_by_pixel_size_m") if isinstance(raw, Mapping) else None
+    if not isinstance(medians, Mapping) or not medians:
+        raise ValueError(f"{where}.brightness_median_by_pixel_size_m : objet non vide attendu.")
+    parsed = {}
+    for size, value in medians.items():
+        try:
+            pixel = float(size)
+        except ValueError:
+            raise ValueError(f"{where} : taille de pixel {size!r} invalide.") from None
+        median = _number(value, f"{where}.brightness_median_by_pixel_size_m.{size}")
+        if pixel <= 0 or not 0 < median <= 255:
+            raise ValueError(f"{where} : pixel > 0 et médiane dans ]0, 255] attendus.")
+        parsed[pixel] = median
+    tolerance = _number(raw.get("tolerance"), f"{where}.tolerance")
+    if not 0 < tolerance < 1:
+        raise ValueError(f"{where}.tolerance : relative, dans ]0, 1[.")
+    return Radiometry(parsed, tolerance, str(raw.get("gain_sensitivity") or "").strip())
+
+
+def _radiometry(radiometry: Radiometry, median: object, pixel: object) -> dict:
+    """Écart de la luminosité médiane réelle à celle du calage (pixel le plus proche)."""
+    sizes = sorted(radiometry.brightness_median)
+    size = (sizes[0] if pixel is None
+            else min(sizes, key=lambda s: (abs(s - float(pixel)), s)))
+    reference = radiometry.brightness_median[size]
+    deviation = None if median is None else float(median) / reference - 1
+    return {"brightness_median": median, "reference_brightness_median": reference,
+            "reference_pixel_size_m": size, "relative_deviation": deviation,
+            "tolerance": radiometry.tolerance,
+            "within_tolerance": None if deviation is None
+            else abs(deviation) <= radiometry.tolerance,
+            "effect": "avertissement seul, statut des unités inchangé"}
 
 
 def parse_rules(data: Mapping, sha256: str = "") -> Rules:
@@ -188,8 +236,10 @@ def check_validity(rules: Rules, actual: Mapping[str, object],
                    ortho_source: str | None = None) -> dict:
     """Compare les paramètres réels d'une délimitation au domaine de validité des règles.
 
-    actual : valeurs de VALIDITY_RANGES (None = inconnue, donc hors domaine) et « crs »
-    (« EPSG:… » ou None). Retour (sérialisable JSON) : in_domain, status des unités
+    actual : valeurs de VALIDITY_RANGES (None = inconnue, donc hors domaine), « crs »
+    (« EPSG:… » ou None) et « brightness_median » (luminosité médiane des unités,
+    pondérée par la surface) : comparée au calage, avertissement seul, jamais de
+    changement de statut. Retour (sérialisable JSON) : in_domain, status des unités
     classées, gaps (paramètre, valeur, domaine) et warnings. SCR hors domaine : rappel
     que les règles viennent d'ailleurs ; Mayotte (EPSG:4471) : rappel du millésime de
     l'ortho à comparer au cyclone Chido (décembre 2024).
@@ -221,6 +271,22 @@ def check_validity(rules: Rules, actual: Mapping[str, object],
             f"Règles calées sur {validity.calibration_area} ({', '.join(validity.crs)}) ; "
             f"SCR de la grille : {crs or 'inconnu'}. Les seuils de couleur et de texture "
             "ne sont pas transposables sans recalage local.")
+    radiometry = None
+    if validity.radiometry is not None:
+        radiometry = _radiometry(validity.radiometry, actual.get("brightness_median"),
+                                 actual.get("pixel_size_m"))
+        if radiometry["within_tolerance"] is False:
+            sensitivity = validity.radiometry.gain_sensitivity
+            warnings.append(
+                f"Luminosité médiane du périmètre {radiometry['brightness_median']:.1f} : "
+                f"{radiometry['relative_deviation']:+.0%} par rapport au calage "
+                f"({radiometry['reference_brightness_median']:g} à "
+                f"{radiometry['reference_pixel_size_m']:g} m ; tolérance "
+                f"±{radiometry['tolerance']:.0%}). Les seuils de luminosité sont absolus"
+                f"{f' : {sensitivity}' if sensitivity else ''}. Vérifier l'orthophoto "
+                "(autre millésime ou mosaïque, ombres, saison) ; l'écart peut aussi venir "
+                "de la seule composition du périmètre (zone surtout boisée ou bâtie). "
+                "Avertissement seul : statut des unités inchangé.")
     if crs == MAYOTTE_CRS:
         warnings.append(
             "Mayotte : vérifier le millésime de l'orthophoto"
@@ -234,6 +300,7 @@ def check_validity(rules: Rules, actual: Mapping[str, object],
         "unit_status": STATUS_OUT_OF_DOMAIN if gaps else STATUS_IN_DOMAIN,
         "gaps": gaps,
         "ortho_source": ortho_source,
+        "radiometry": radiometry,
         "warnings": warnings,
     }
 
