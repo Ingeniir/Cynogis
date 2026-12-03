@@ -242,9 +242,11 @@ def persist_delineation(
     # Domaine de validité des règles : paramètres réels de toute la chaîne.
     preparation_meta = io._read_json(prep / "preparation.json")
     segmentation_meta = io._read_json(seg / "segmentation.json")
+    slic = segmentation_meta.get("configuration") or {}
     observed = {
         "pixel_size_m": resolution,
-        "smoothing_m": (segmentation_meta.get("configuration") or {}).get("smoothing_m"),
+        "target_segment_area_m2": slic.get("target_segment_area_m2"),
+        "smoothing_m": slic.get("smoothing_m"),
         "color_distance_max": float(config.color_distance_max),
         "min_mapping_area_m2": float(config.min_mapping_area_m2),
         "crs": _authority(grid["crs_wkt"]),
@@ -293,7 +295,8 @@ def persist_delineation(
     observed["brightness_median"] = float(
         brightness[order][np.searchsorted(cumulated, cumulated[-1] / 2)])
     validity = check_validity(rules, observed,
-                              ortho_source=(preparation_meta.get("source") or {}).get("path"))
+                              ortho_source=(preparation_meta.get("source") or {}).get("path"),
+                              acquisition_date=trace["acquisition_date"])
 
     ndvi, ndvi_report = None, None
     nir_path = prep / "image_nir.tif"

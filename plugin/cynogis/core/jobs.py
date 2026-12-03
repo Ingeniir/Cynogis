@@ -73,6 +73,9 @@ class PrepareLandcover:
     nir_band: int | None = None
     source_label: str | None = None
     acquisition_date: str | None = None
+    # Surface du périmètre mesurée par l'outil (ellipsoïdale) et sa méthode.
+    aoi_area_m2: float | None = None
+    aoi_area_method: str | None = None
 
 
 @dataclass(frozen=True)

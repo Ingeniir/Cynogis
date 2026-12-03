@@ -390,6 +390,9 @@ def _build_preparation_step(
     parent, root_warnings = _output_parent(output_parent)
     warnings.extend(root_warnings)
 
+    # Surface du périmètre (ellipsoïdale si l'ellipsoïde du projet est défini),
+    # comparée par la préparation à la surface d'analyse rastérisée.
+    da = distance_area(aoi.crs())
     step = PrepareLandcover(
         raster_path=Path(path_text),
         aoi_wkb=bytes(geometry.asWkb()),
@@ -398,6 +401,8 @@ def _build_preparation_step(
         output_parent=parent,
         config=config,
         nir_band=nir,
+        aoi_area_m2=area_m2(da, geometry),
+        aoi_area_method=area_method(da),
     )
     return step, warnings
 
@@ -472,6 +477,9 @@ def prepare_landcover_inputs(
     (≈ 25 ha à 0,5 m natifs, ≈ 400 ha avec working_resolution_m = 2). Les sorties
     sont sur la grille de travail de cette fenêtre.
     Le périmètre doit déjà partager le SCR projeté métrique du raster.
+    Résultat : areas (surface du périmètre, ellipsoïdale, contre surface d'analyse
+    rastérisée ; avertissement au-delà de 1 % d'écart) et slic (surface cible SLIC
+    minimale pour la segmentation, à comparer aux 100 m² du calage des règles).
     Produit les rasters de préparation et leur manifeste, sans modifier
     la source ni charger de couche. Exécution par job avec annulation
     coopérative. Sorties dans <projet>/mcp_outputs/obia/ (repli
@@ -509,6 +517,18 @@ def prepare_landcover_inputs(
             f"{excluded} pixels du périmètre sont exclus "
             "par les masques source."
         )
+    if report["areas"] and report["areas"]["warning"]:
+        warnings.append(report["areas"]["warning"])
+    # Taille cible SLIC : la valeur de calage des règles doit passer la limite de graines.
+    calibrated = load_rules().validity.ranges["target_segment_area_m2"][0]
+    minimum = report["slic"]["min_target_segment_area_m2"]
+    if minimum > calibrated:
+        warnings.append(
+            f"Segmentation : target_segment_area_m2 devra valoir au moins {minimum:g} m² "
+            f"(limite de 10 000 graines) ; la valeur de calage des règles ({calibrated:g} m²) "
+            "sera refusée, et "
+            "toute autre valeur place les classes hors du domaine de validité "
+            "(« proposé_hors_domaine »). Réduire le périmètre pour rester dans le domaine.")
 
     directory = Path(report["output_directory"])
     outputs = [

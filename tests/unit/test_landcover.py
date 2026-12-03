@@ -298,3 +298,17 @@ def test_doctest_du_reechantillonnage():
 
     result = doctest.testmod(resample)
     assert result.attempted > 0 and result.failed == 0
+
+
+def test_comparaison_surface_perimetre():
+    from cynogis.core.landcover import AOI_AREA_TOLERANCE, compare_aoi_area
+
+    assert AOI_AREA_TOLERANCE == 0.01
+    close = compare_aoi_area(640_000.0, "ellipsoïdale (EPSG:7019)", 640_064.0)
+    assert close["relative_deviation"] == pytest.approx(0.0001)
+    assert close["warning"] is None and close["aoi_area_method"].startswith("ellipsoïdale")
+    far = compare_aoi_area(640_000.0, "ellipsoïdale (EPSG:7019)", 620_000.0)
+    assert far["relative_deviation"] == pytest.approx(-0.03125)
+    assert "-3.1%" in far["warning"] and "hors de l'emprise" in far["warning"]
+    with pytest.raises(ValueError):
+        compare_aoi_area(0.0, "x", 10.0)

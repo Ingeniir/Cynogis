@@ -21,6 +21,9 @@ BASE = {
     "validity": {
         "calibration_area": "Saint-Pierre, La Réunion",
         "pixel_size_m": {"min": 0.5, "max": 1.0}, "smoothing_m": {"min": 2, "max": 2},
+        "target_segment_area_m2": {"min": 100, "max": 100},
+        "vintage_check": {"crs": ["EPSG:4471"], "event": "cyclone Chido",
+                          "event_date": "2024-12-14"},
         "color_distance_max": {"min": 15, "max": 15},
         "min_mapping_area_m2": {"min": 500, "max": 500}, "crs": ["EPSG:2975"],
         "radiometry_warning_only": {
@@ -93,6 +96,9 @@ def test_regles_pir_et_repli_rgb():
     (lambda d: d["validity"].update(crs=[]), "validity.crs"),
     (lambda d: d["validity"].update(crs=["2975"]), "validity.crs"),
     (lambda d: d["validity"].update(calibration_area=""), "calibration_area"),
+    (lambda d: d["validity"].pop("target_segment_area_m2"), "target_segment_area_m2"),
+    (lambda d: d["validity"]["vintage_check"].update(event_date="déc. 2024"), "event_date"),
+    (lambda d: d["validity"]["vintage_check"].update(crs=[]), "vintage_check.crs"),
     (lambda d: d["validity"]["radiometry_warning_only"].update(tolerance=0), "tolerance"),
     (lambda d: d["validity"]["radiometry_warning_only"].update(
         brightness_median_by_pixel_size_m={}), "objet non vide"),
@@ -129,8 +135,8 @@ def test_caracteristiques_d_unite():
     assert black["ndvi_mean"] is None
 
 
-REUNION_1M = {"pixel_size_m": 1.0, "smoothing_m": 2.0, "color_distance_max": 15.0,
-              "min_mapping_area_m2": 500.0, "crs": "EPSG:2975"}
+REUNION_1M = {"pixel_size_m": 1.0, "target_segment_area_m2": 100.0, "smoothing_m": 2.0,
+              "color_distance_max": 15.0, "min_mapping_area_m2": 500.0, "crs": "EPSG:2975"}
 
 
 def test_regles_livrees_domaine_du_calage_v2():
@@ -149,8 +155,8 @@ def test_dans_le_domaine():
 
 
 def test_hors_domaine_mayotte():
-    actual = {"pixel_size_m": 2.0, "smoothing_m": 2.0, "color_distance_max": 30.0,
-              "min_mapping_area_m2": 500.0, "crs": "EPSG:4471"}
+    actual = {"pixel_size_m": 2.0, "target_segment_area_m2": 100.0, "smoothing_m": 2.0,
+              "color_distance_max": 30.0, "min_mapping_area_m2": 500.0, "crs": "EPSG:4471"}
     report = check_validity(parse_rules(BASE), actual, ortho_source="C:/ortho_2023.tif")
     assert not report["in_domain"] and report["unit_status"] == "proposé_hors_domaine"
     assert {g["parameter"]: g["value"] for g in report["gaps"]} == {
@@ -198,3 +204,31 @@ def test_regles_livrees_radiometrie_du_calage():
     radiometry = load_rules().validity.radiometry
     assert radiometry.tolerance == 0.05
     assert set(radiometry.brightness_median) == {0.5, 1.0}
+
+
+MAYOTTE = {**REUNION_1M, "crs": "EPSG:4471"}
+
+
+@pytest.mark.parametrize(("acquisition", "expected", "absent"), [
+    ("2022", "Ortho antérieure au cyclone Chido (2024-12-14)", "postérieure"),
+    ("2024-06-30", "végétation potentiellement disparue", "défoliée ou"),
+    ("2025-03-01", "Ortho postérieure au cyclone Chido", "potentiellement disparue"),
+    ("2026", "défoliée", "potentiellement disparue"),
+    ("2024", "millésime 2024 sans date précise, C:/ortho.tif", "Ortho "),
+    (None, "millésime inconnu, C:/ortho.tif", "Ortho "),
+])
+def test_millesime_et_cyclone_chido(acquisition, expected, absent):
+    report = check_validity(parse_rules(BASE), MAYOTTE, ortho_source="C:/ortho.tif",
+                            acquisition_date=acquisition)
+    (chido,) = [w for w in report["warnings"] if "Chido" in w]
+    assert expected in chido and absent not in chido
+    assert report["acquisition_date"] == acquisition
+
+
+def test_regles_livrees_chido_et_cible_slic_en_configuration():
+    validity = load_rules().validity
+    assert validity.vintage.event_date == "2024-12-14"
+    assert validity.vintage.crs == ("EPSG:4471",)
+    assert validity.ranges["target_segment_area_m2"] == (100.0, 100.0)
+    report = check_validity(load_rules(), {**REUNION_1M, "target_segment_area_m2": 400.0})
+    assert [g["parameter"] for g in report["gaps"]] == ["target_segment_area_m2"]
