@@ -228,7 +228,8 @@ def _remove_tree(root: Path, timeout: float = 5.0) -> None:
     Après apply_landscape_style ou check_landscape, QGIS peut garder le GeoPackage des
     unités ouvert même une fois la couche retirée du projet (connexion OGR partagée) :
     nouvelles tentatives, puis dossier laissé dans %TEMP% avec un message, sans faire
-    échouer l'essai. ponytail: à traiter pour l'outil de nettoyage des dossiers (Lot 6).
+    échouer l'essai. Les dossiers de runs, eux, se purgent par purge_landcover_outputs
+    (tools/landcover_cleanup.py), qui invalide ces connexions OGR avant suppression.
     """
     deadline = time.monotonic() + timeout
     while True:
