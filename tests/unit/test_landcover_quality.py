@@ -47,3 +47,37 @@ def test_reference_indeterminee_exclue_symetriquement():
     assert metrics["overall_agreement"] == 1.0
     assert metrics["reference_undetermined_m2"] == 10_000
     assert metrics["compared_m2"] == 20_000 and "0" not in metrics["per_class"]
+
+
+def test_desaccords_de_pontius():
+    # Matrice ci-dessus : proposé 2 = 80, 3 = 20 ; référence 2 = 65, 3 = 35 (N = 100).
+    # Quantité : (|80-65| + |20-35|) / 200 = 0.15.
+    # Allocation : 2·min(80-60, 65-60) + 2·min(20-15, 35-15) = 10 + 10 → 20/200 = 0.10.
+    metrics = confusion_metrics({("2", "2"): 60, ("2", "3"): 20, ("3", "3"): 15,
+                                 ("3", "2"): 5, ("0", "2"): 25})
+    assert metrics["quantity_disagreement"] == pytest.approx(0.15)
+    assert metrics["allocation_disagreement"] == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize("matrix", [
+    {("1", "1"): 7, ("1", "2"): 3, ("2", "1"): 11, ("2", "2"): 40, ("3", "2"): 9,
+     ("3", "3"): 2, ("2", "3"): 5, ("0", "3"): 8, ("1", "0"): 4},
+    {("1", "2"): 10, ("2", "1"): 10},                        # pure allocation
+    {("1", "1"): 10, ("1", "2"): 30},                        # pure quantité
+])
+def test_pontius_somme_egale_au_desaccord(matrix):
+    metrics = confusion_metrics(matrix)
+    total = metrics["quantity_disagreement"] + metrics["allocation_disagreement"]
+    assert total == pytest.approx(1 - metrics["overall_agreement"])
+    assert metrics["quantity_disagreement"] >= 0 and metrics["allocation_disagreement"] >= 0
+
+
+def test_pontius_cas_purs_et_vide():
+    swap = confusion_metrics({("1", "2"): 10, ("2", "1"): 10})
+    assert swap["quantity_disagreement"] == 0 and swap["allocation_disagreement"] == 1
+    excess = confusion_metrics({("1", "1"): 10, ("1", "2"): 30})
+    assert excess["quantity_disagreement"] == pytest.approx(0.75)
+    assert excess["allocation_disagreement"] == 0
+    empty = confusion_metrics({("0", "1"): 10, ("1", "0"): 5})  # rien de comparable
+    assert empty["quantity_disagreement"] is None
+    assert empty["allocation_disagreement"] is None

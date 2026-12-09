@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -36,6 +37,7 @@ from ..core.landcover import (
     validate_rgb_bands,
 )
 from ..core.landcover_classify import load_rules
+from ..core.landcover_trace import parse_acquisition_date
 from ..core.registry import Level, tool
 from ..core.schema import Param
 from .common import (
@@ -388,6 +390,9 @@ def _build_preparation_step(
     parent, root_warnings = _output_parent(output_parent)
     warnings.extend(root_warnings)
 
+    # Surface du périmètre (ellipsoïdale si l'ellipsoïde du projet est défini),
+    # comparée par la préparation à la surface d'analyse rastérisée.
+    da = distance_area(aoi.crs())
     step = PrepareLandcover(
         raster_path=Path(path_text),
         aoi_wkb=bytes(geometry.asWkb()),
@@ -396,6 +401,8 @@ def _build_preparation_step(
         output_parent=parent,
         config=config,
         nir_band=nir,
+        aoi_area_m2=area_m2(da, geometry),
+        aoi_area_method=area_method(da),
     )
     return step, warnings
 
@@ -437,6 +444,16 @@ def _build_preparation_step(
         required=False,
     ),
     "output_parent": Param("string", _OUTPUT_PARENT_HELP, required=False),
+    "source_label": Param(
+        "string",
+        "Nom de l'orthophoto source pour la traçabilité (ex. « BD ORTHO IRC 2022 "
+        "La Réunion »), recopié dans les manifestes.",
+        required=False),
+    "acquisition_date": Param(
+        "string",
+        "Millésime de l'orthophoto : année « AAAA » ou date de prise de vue "
+        "« AAAA-MM-JJ » ; repris dans l'attribut provenance des unités.",
+        required=False),
 })
 def prepare_landcover_inputs(
     raster_layer_id: str,
@@ -447,6 +464,8 @@ def prepare_landcover_inputs(
     nir_band: int | None = None,
     working_resolution_m: float | None = None,
     output_parent: str | None = None,
+    source_label: str | None = None,
+    acquisition_date: str | None = None,
 ) -> Steps:
     """Prépare les entrées OBIA dans un nouveau dossier, sans segmentation.
 
@@ -458,11 +477,20 @@ def prepare_landcover_inputs(
     (≈ 25 ha à 0,5 m natifs, ≈ 400 ha avec working_resolution_m = 2). Les sorties
     sont sur la grille de travail de cette fenêtre.
     Le périmètre doit déjà partager le SCR projeté métrique du raster.
+    Résultat : areas (surface du périmètre, ellipsoïdale, contre surface d'analyse
+    rastérisée ; avertissement au-delà de 1 % d'écart) et slic (surface cible SLIC
+    minimale pour la segmentation, à comparer aux 100 m² du calage des règles).
     Produit les rasters de préparation et leur manifeste, sans modifier
     la source ni charger de couche. Exécution par job avec annulation
     coopérative. Sorties dans <projet>/mcp_outputs/obia/ (repli
     ~/.cynogis/mcp_outputs/obia/ si le projet n'est pas enregistré).
     """
+    # Avant _build_preparation_step, qui crée la racine de sortie en dernier.
+    try:
+        acquisition_date = parse_acquisition_date(acquisition_date)
+    except ValueError as exc:
+        raise ToolError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+    source_label = (source_label or "").strip() or None
     step, warnings = _build_preparation_step(
         raster_layer_id=raster_layer_id,
         aoi_layer_id=aoi_layer_id,
@@ -473,6 +501,13 @@ def prepare_landcover_inputs(
         nir_band=nir_band,
         working_resolution_m=working_resolution_m,
     )
+    step = replace(step, source_label=source_label, acquisition_date=acquisition_date)
+    if source_label is None:
+        warnings.append("source_label absent : orthophoto source non nommée dans les "
+                        "manifestes (seule son empreinte est tracée).")
+    if acquisition_date is None:
+        warnings.append("acquisition_date absent : millésime de l'orthophoto inconnu, "
+                        "noté « inconnu » dans la provenance des unités.")
 
     report = yield step
 
@@ -482,6 +517,18 @@ def prepare_landcover_inputs(
             f"{excluded} pixels du périmètre sont exclus "
             "par les masques source."
         )
+    if report["areas"] and report["areas"]["warning"]:
+        warnings.append(report["areas"]["warning"])
+    # Taille cible SLIC : la valeur de calage des règles doit passer la limite de graines.
+    calibrated = load_rules().validity.ranges["target_segment_area_m2"][0]
+    minimum = report["slic"]["min_target_segment_area_m2"]
+    if minimum > calibrated:
+        warnings.append(
+            f"Segmentation : target_segment_area_m2 devra valoir au moins {minimum:g} m² "
+            f"(limite de 10 000 graines) ; la valeur de calage des règles ({calibrated:g} m²) "
+            "sera refusée, et "
+            "toute autre valeur place les classes hors du domaine de validité "
+            "(« proposé_hors_domaine »). Réduire le périmètre pour rester dans le domaine.")
 
     directory = Path(report["output_directory"])
     outputs = [
@@ -638,7 +685,10 @@ def delineate_landcover(
     puis ajoute la couche des unités au groupe « Cynogis ». Les unités sont des zones
     homogènes en couleur, chacune avec une classe PROPOSÉE par des règles déterministes
     (pays_code : grand poste de la nomenclature ou 0 Indéterminé, score qui n'est pas
-    une probabilité, statut « proposé », règle et provenance). Surfaces : plane
+    une probabilité, statut « proposé », règle et provenance). Règles calées à
+    La Réunion (EPSG:2975) pour un domaine de paramètres (data.validity) : hors de ce
+    domaine (autre résolution, lissage, fusion ou SCR, ex. Mayotte), statut
+    « proposé_hors_domaine » et avertissement. Surfaces : plane
     projetée 2D par unité (area_plan_m2) et total ellipsoïdal de référence. Si la
     préparation a une bande PIR (nir_band), champ ndvi_mean : NDVI moyen par unité,
     relatif (valeurs brutes de l'image, pas des réflectances). Limites du moteur : un
@@ -696,6 +746,7 @@ def delineate_landcover(
         "réglementaire ; le score n'est pas une probabilité.",
         "Limites en marches d'escalier sur la grille du raster, non simplifiées.",
         "Paramètres de fusion expérimentaux, pas une validation terrain.",
+        *report["validity"]["warnings"],
     ]
     ndvi = report["ndvi"]
     if ndvi:

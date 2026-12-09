@@ -22,7 +22,12 @@ def group_of(code: str) -> str:
 
 
 def confusion_metrics(matrix: Mapping[tuple[str, str], float]) -> dict:
-    """Taux d'accord, précision et rappel par classe, kappa, à partir des surfaces.
+    """Taux d'accord, précision et rappel par classe, kappa, désaccords de Pontius.
+
+    Désaccord (Pontius et Millones, 2011), sur la même surface classée que le taux
+    d'accord : quantité Q = Σ|proposé_c - référence_c| / 2N (erreur sur la part de chaque
+    classe) ; allocation A = Σ 2·min(commission_c, omission_c) / 2N (bonne part, mauvais
+    endroit). Q + A = 1 - taux d'accord.
 
     matrix : {(classe proposée, classe de référence): surface m²}. Classes proposées
     « 0 » : part non classée, hors du calcul d'accord. Référence « 0 » sous une unité
@@ -46,6 +51,14 @@ def confusion_metrics(matrix: Mapping[tuple[str, str], float]) -> dict:
     overall = agreed / total if total else None
     expected = (math.fsum(predicted[c] * reference[c] for c in classes) / total ** 2
                 if total else None)
+    if total:
+        quantity = math.fsum(abs(predicted[c] - reference[c]) for c in classes) / (2 * total)
+        allocation = math.fsum(
+            2 * min(predicted[c] - classified.get((c, c), 0.0),
+                    reference[c] - classified.get((c, c), 0.0))
+            for c in classes) / (2 * total)
+    else:
+        quantity = allocation = None
     kappa = (None if overall is None or expected is None or expected == 1
              else (overall - expected) / (1 - expected))
     per_class = {
@@ -69,5 +82,7 @@ def confusion_metrics(matrix: Mapping[tuple[str, str], float]) -> dict:
         "undetermined_share": undetermined / compared if compared else None,
         "overall_agreement": overall,
         "kappa": kappa,
+        "quantity_disagreement": quantity,
+        "allocation_disagreement": allocation,
         "per_class": per_class,
     }

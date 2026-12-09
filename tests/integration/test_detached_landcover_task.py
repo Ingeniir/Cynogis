@@ -277,8 +277,9 @@ def test_real_task_queued_already_holds_guard():
             assert guard_free()
     finally:
         blocker_release.set()
-        spin(lambda: blocker.status() in (QgsTask.TaskStatus.Complete,
-                                          QgsTask.TaskStatus.Terminated))
+        from qgis.PyQt import sip  # détruit par deleteLater : fini
+        spin(lambda: sip.isdeleted(blocker) or blocker.status() in (
+            QgsTask.TaskStatus.Complete, QgsTask.TaskStatus.Terminated))
         pool.setMaxThreadCount(saved_threads)
 
 

@@ -52,7 +52,9 @@ def evaluate_landcover(layer_id: str, reference_layer_id: str, reference_field: 
                        code_field: str, level: str) -> Steps:
     """Compare les classes proposées par l'OBIA à une référence de contrôle, par
     intersections réelles : matrice de confusion en surfaces (ha), taux d'accord pondéré
-    par la surface, précision et rappel par classe, kappa. Les unités « 0 Indéterminé »
+    par la surface, précision et rappel par classe, kappa, désaccords de quantité et
+    d'allocation (Pontius : leur somme vaut 1 - taux d'accord ; quantité = mauvaise part
+    de chaque classe, allocation = bonne part au mauvais endroit). Les unités « 0 Indéterminé »
     sont rapportées à part (ni justes ni fausses) ; seule la surface couverte par les
     deux couches est comparée. Ne modifie rien."""
     layer = get_vector_layer(layer_id)
@@ -154,6 +156,9 @@ def evaluate_landcover(layer_id: str, reference_layer_id: str, reference_field: 
         "undetermined_share": metrics["undetermined_share"],
         "overall_agreement": metrics["overall_agreement"],
         "kappa": metrics["kappa"],
+        # Pontius : 1 - overall_agreement = quantité + allocation (surface classée).
+        "quantity_disagreement": metrics["quantity_disagreement"],
+        "allocation_disagreement": metrics["allocation_disagreement"],
         "per_class": {c: {"precision": v["precision"], "recall": v["recall"],
                           "predicted_ha": round(v["predicted_m2"] / ha, 4),
                           "reference_ha": round(v["reference_m2"] / ha, 4)}

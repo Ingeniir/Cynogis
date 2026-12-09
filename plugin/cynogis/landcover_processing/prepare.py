@@ -24,12 +24,20 @@ from ..core.landcover import (
     PreparationConfig,
     aoi_window,
     coarse_window,
+    compare_aoi_area,
     resampling_factor,
     validate_nir_band,
     validate_rgb_bands,
 )
 from ..core.landcover_execution import LandcoverControl, landcover_control
+from ..core.landcover_trace import (
+    library_versions,
+    ortho_fingerprint,
+    parse_acquisition_date,
+    traceability,
+)
 from .resample import block_mean
+from .segment import MAX_REQUESTED_SEGMENTS
 
 
 def _check(code, operation: str) -> None:
@@ -381,6 +389,10 @@ def prepare_native_inputs(
     config: PreparationConfig,
     control: LandcoverControl | None = None,
     nir_band: int | None = None,
+    source_label: str | None = None,
+    acquisition_date: str | None = None,
+    aoi_area_m2: float | None = None,
+    aoi_area_method: str | None = None,
 ) -> dict:
     """Prépare un petit extrait sans modifier ses valeurs ni sa grille.
 
@@ -408,6 +420,10 @@ def prepare_native_inputs(
 
     nir_band (facultatif) : bande proche infrarouge exportée telle quelle dans
     image_nir.tif, même grille ; son masque source entre dans validity_mask.
+
+    aoi_area_m2 / aoi_area_method (facultatifs) : surface du périmètre mesurée par
+    l'appelant ; comparée à la surface d'analyse dans report["areas"] (écart, warning).
+    report["slic"] : surface cible SLIC minimale pour rester sous la limite de graines.
     """
 
     control = landcover_control(control, "Préparation OBIA")
@@ -423,7 +439,9 @@ def prepare_native_inputs(
     if not output_parent.is_dir():
         raise ValueError("Le dossier parent de sortie doit déjà exister.")
 
+    acquisition_date = parse_acquisition_date(acquisition_date)
     geometry = _aoi_geometry(aoi_wkb)
+    ortho = ortho_fingerprint(raster_path)                  # avant lecture : source servie
     rgb, nir, validity, grid, band_metadata, window = _read_source(
         raster_path, rgb_bands, config, geometry, aoi_crs_wkt, nir_band
     )
@@ -455,6 +473,9 @@ def prepare_native_inputs(
         != counts["valid_pixels_whole_raster"] + counts["invalid_pixels_whole_raster"]
     ):
         raise RuntimeError("Comptages incohérents.")
+    # Surface d'analyse plane : pixels d'analyse fois surface d'un pixel de travail.
+    analysis_area = counts["analysis_pixels"] * abs(
+        grid["geotransform"][1] * grid["geotransform"][5])
 
     control.checkpoint(35)
 
@@ -520,11 +541,18 @@ def prepare_native_inputs(
                 "crs_wkt": aoi_crs_wkt,
                 "rasterization": "GDAL standard, ALL_TOUCHED=FALSE",
             },
-            "versions": {
-                "gdal": gdal.VersionInfo("RELEASE_NAME"),
-                "numpy": np.__version__,
-            },
+            "versions": {"gdal": gdal.VersionInfo("RELEASE_NAME"), **library_versions()},
+            "traceability": traceability(ortho, source_label, acquisition_date),
             "counts": counts,
+            "areas": (None if aoi_area_m2 is None else compare_aoi_area(
+                aoi_area_m2, aoi_area_method or "non précisée", analysis_area)),
+            "slic": {
+                "max_requested_segments": MAX_REQUESTED_SEGMENTS,
+                # Plus petite surface cible acceptée par la segmentation, arrondie au
+                # centième supérieur (formule : surface d'analyse / graines maximales).
+                "min_target_segment_area_m2":
+                    math.ceil(analysis_area / MAX_REQUESTED_SEGMENTS * 100) / 100,
+            },
             "mask_semantics": {
                 "binary_masks": "0=false, 1=true; no numeric NoData",
                 "image_rgb_mask": "validity_mask",
