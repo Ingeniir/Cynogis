@@ -25,12 +25,17 @@ def confusion_metrics(matrix: Mapping[tuple[str, str], float]) -> dict:
     """Taux d'accord, précision et rappel par classe, kappa, à partir des surfaces.
 
     matrix : {(classe proposée, classe de référence): surface m²}. Classes proposées
-    « 0 » : part non classée, hors du calcul d'accord.
+    « 0 » : part non classée, hors du calcul d'accord. Référence « 0 » sous une unité
+    classée : rapportée à part (reference_undetermined_m2), hors du calcul d'accord.
     """
     classified = {key: area for key, area in matrix.items()
-                  if key[0] != UNDETERMINED and area > 0}
+                  if UNDETERMINED not in key and area > 0}
     undetermined = math.fsum(area for (pred, _), area in matrix.items()
                              if pred == UNDETERMINED and area > 0)
+    # Référence « 0 » : le contrôle ne tranche pas, ni accord ni erreur (symétrique).
+    reference_undetermined = math.fsum(area for (pred, ref), area in matrix.items()
+                                       if pred != UNDETERMINED and ref == UNDETERMINED
+                                       and area > 0)
     total = math.fsum(classified.values())
     classes = sorted({c for key in classified for c in key})
     predicted = {c: math.fsum(a for (p, _), a in classified.items() if p == c)
@@ -55,11 +60,12 @@ def confusion_metrics(matrix: Mapping[tuple[str, str], float]) -> dict:
         }
         for c in classes
     }
-    compared = total + undetermined
+    compared = total + undetermined + reference_undetermined
     return {
         "compared_m2": compared,
         "classified_m2": total,
         "undetermined_m2": undetermined,
+        "reference_undetermined_m2": reference_undetermined,
         "undetermined_share": undetermined / compared if compared else None,
         "overall_agreement": overall,
         "kappa": kappa,

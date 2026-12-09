@@ -20,6 +20,7 @@ from ..core.errors import ErrorCode, ToolError
 from ..core.jobs import (
     DelineateLandcover,
     ExtractLandcoverFeatures,
+    Pacer,
     PrepareLandcover,
     SegmentLandcover,
     Steps,
@@ -571,12 +572,16 @@ def _build_segmentation_step(
     return step, warnings
 
 
-def _ellipsoidal_total(layer) -> tuple[float, str]:
+def _ellipsoidal_total(layer) -> Steps:
+    """(surface ellipsoïdale totale en m², méthode) ; rend la main à QGIS (Pacer)."""
     da = distance_area(layer.crs())
     request = QgsFeatureRequest().setNoAttributes()
-    # ponytail: parcours sur le thread principal, borné par le million de pixels du moteur
-    total = sum(area_m2(da, feature.geometry()) for feature in layer.getFeatures(request))
-    return total, area_method(da)
+    pace = Pacer("surface ellipsoïdale des unités", layer.featureCount())
+    areas = []
+    for i, feature in enumerate(layer.getFeatures(request)):
+        yield from pace(i)
+        areas.append(area_m2(da, feature.geometry()))
+    return math.fsum(areas), area_method(da)
 
 
 @tool(level=Level.CREATE, params={
@@ -681,7 +686,7 @@ def delineate_landcover(
 
     directory = Path(report["output_directory"])
     layer = add_to_project(directory / "delineation.gpkg", f"Unités OBIA {report['run_id']}")
-    total, method = _ellipsoidal_total(layer)
+    total, method = yield from _ellipsoidal_total(layer)
     diagnostics = report["diagnostics"]
     by_code = report["classification"]["by_code"]
     warnings = [

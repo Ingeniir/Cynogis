@@ -28,6 +28,7 @@ from typing import Any
 from ..core.landcover import DelineationConfig
 from ..core.landcover_classify import classify, load_rules, unit_features
 from ..core.landcover_execution import LandcoverControl, landcover_control
+from ..core.landcover_simplify import node_grid_rings
 from ..core.landscape import BY_CODE, GROUPS
 from .merge import merge_segments
 from .persist_features import _directory, _schema
@@ -136,16 +137,32 @@ def _write_units(path: Path, regions, grid: dict, fields: list[tuple[str, str]],
         io._check(gdal.Polygonize(band, band, layer, 0, [], callback=None), "vectorisation")
         band = None
 
+        # Polygonize ne garde que les sommets où la limite tourne : à une jonction en T,
+        # l'unité d'en face n'a pas le sommet et GEOS juge la couverture invalide. On
+        # réinsère ces sommets colinéaires (géométries et surfaces inchangées).
         layer.ResetReading()
-        fids = [feature.GetFID() for feature in layer]
+        fids, shapes = [], []
+        for feature in layer:
+            geometry = feature.GetGeometryRef()
+            fids.append(feature.GetFID())
+            shapes.append([[(x, y) for x, y, *_ in geometry.GetGeometryRef(i).GetPoints()]
+                           for i in range(geometry.GetGeometryCount())])
+        noded = node_grid_rings(shapes)
         io._check(layer.StartTransaction(), "début de transaction")
         polygons = 0
-        for fid in fids:
+        for fid, rings in zip(fids, noded, strict=True):
             feature = layer.GetFeature(fid)
             unit = feature.GetFieldAsInteger64("unit_id")
             for name, value in rows[unit].items():
                 if value is not None:                   # None : champ laissé NULL
                     feature.SetField(name, value)
+            polygon = ogr.Geometry(ogr.wkbPolygon)
+            for points in rings:
+                ring = ogr.Geometry(ogr.wkbLinearRing)
+                for x, y in points:
+                    ring.AddPoint_2D(x, y)
+                polygon.AddGeometry(ring)
+            io._check(feature.SetGeometry(polygon), "géométrie d'une unité")
             io._check(layer.SetFeature(feature), "mise à jour d'une unité")
             polygons += 1
         io._check(layer.CommitTransaction(), "fin de transaction")
@@ -323,7 +340,11 @@ def persist_delineation(
         report = {
             "schema_version": 1, "scope": "unclassified_delineation", "status": "complete",
             "run_id": run.name, "output_directory": str(run),
-            "inputs_sha256": before, "configuration": asdict(config), "grid": grid,
+            "inputs_sha256": before,
+            # Dossiers d'entrée : chaîne de dépendances lue par la purge des sorties.
+            "input_directories": {"preparation": str(prep), "segmentation": str(seg),
+                                  "features": str(feat)},
+            "configuration": asdict(config), "grid": grid,
             "pixel_size_m": resolution, "layer_name": LAYER_NAME,
             "versions": {"numpy": np.__version__, "gdal": gdal.VersionInfo("RELEASE_NAME")},
             "diagnostics": {
